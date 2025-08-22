@@ -178,7 +178,10 @@ class UAVTopologyEnv(gym.Env):
         self.curr_step = 0
         self.max_coverage_rate = 0.0
         self.active_agents = list(range(self.num_agents))
-
+        # 重置轨迹
+        if hasattr(self, "_trails"):
+            for dq in self._trails:
+                dq.clear()
         # 重置奖励相关参数
         self.covered_targets = set()
 
@@ -265,14 +268,14 @@ class UAVTopologyEnv(gym.Env):
         observations = {f"agent_{i}": obs_list[i] for i in range(self.num_agents)}
 
         # 环境信息
+        cov_rate, fully_conn, max_cov, unconn_cnt, pri_cov = self.calculate_coverage_complete()
         info = {
             'speed_violations': speed_violations,
-            'coverage_rate': self.calculate_coverage_complete()[0],
-            'connectivity': self.calculate_coverage_complete()[1],
+            'coverage_rate': cov_rate,
+            'connectivity': fully_conn,
             'active_agents': self.active_agents.copy(),
             'step': self.curr_step
         }
-
         return observations, rewards, dones, truncated, info
 
     def get_state(self) -> Dict:
@@ -517,19 +520,23 @@ class UAVTopologyEnv(gym.Env):
         return speed_limits
 
     def _compute_connectivity_matrix(self):
-        """计算连接性矩阵"""
+        """计算连接性矩阵（向量化）"""
         n = self.num_agents
-        connectivity_matrix = np.zeros((n, n), dtype=bool)
+        if n == 0:
+            return np.zeros((0, 0), dtype=bool)
 
-        for i in range(n):
-            for j in range(i+1, n):
-                if i in self.active_agents and j in self.active_agents:
-                    dist = np.linalg.norm(self.agent_pos[i] - self.agent_pos[j])
-                    if dist <= self.communication_range:
-                        connectivity_matrix[i, j] = True
-                        connectivity_matrix[j, i] = True
+        P = self.agent_pos
+        d2 = ((P[:, None, :] - P[None, :, :])**2).sum(-1)
+        adj = d2 <= (self.communication_range**2)
+        np.fill_diagonal(adj, False)
 
-        return connectivity_matrix
+        # 非活跃直接置 False
+        active_mask = np.zeros(n, dtype=bool)
+        active_mask[self.active_agents] = True
+        adj &= active_mask[:, None]
+        adj &= active_mask[None, :]
+
+        return adj
 
     def _find_critical_neighbors(self, agent_id, connectivity_matrix):
         """找到agent的关键邻居集合"""
@@ -626,77 +633,61 @@ class UAVTopologyEnv(gym.Env):
                                           -self.world_size, self.world_size)
 
     def calculate_coverage_complete(self):
-        """计算完整覆盖率信息"""
-        # 计算目标点是否被覆盖 (只考虑活跃UAV)
-        covered_flags = []
-        for target in self.target_pos:
-            covered = False
-            for i in self.active_agents:
-                agent_pos = self.agent_pos[i]
-                distance = np.linalg.norm(target - agent_pos)
-                if distance <= self.coverage_radius:
-                    covered = True
-                    break
-            covered_flags.append(covered)
+        """计算覆盖率、连通性等（向量化加速版）"""
+        import numpy as np
 
-        # 计算覆盖率
-        covered_count = sum(covered_flags)
-        total_targets = len(self.target_pos)
-        coverage_rate = covered_count / total_targets if total_targets > 0 else 0
+        active = np.array(self.active_agents, dtype=int)
+        num_active = active.size
 
-        # 构建通信邻接矩阵 (只考虑活跃UAV)
-        active_agents = list(self.active_agents)
-        num_active = len(active_agents)
+        # --- 覆盖率：一次广播 agent-target 距离 ---
+        if self.num_targets == 0 or num_active == 0:
+            coverage_rate = 0.0
+            priority_coverage_rate = 0.0
+        else:
+            A = self.agent_pos[active]                          # (n,2)
+            T = self.target_pos                                 # (m,2)
+            d2_at = ((A[:, None, :] - T[None, :, :])**2).sum(-1)  # (n,m)
+            covered = (d2_at <= (self.coverage_radius**2)).any(axis=0)  # (m,)
+            coverage_rate = float(covered.mean())
 
+            if len(self.priority_target_indices) > 0:
+                pri_mask = np.zeros(len(T), dtype=bool)
+                pri_mask[self.priority_target_indices] = True
+                if pri_mask.any():
+                    priority_coverage_rate = float(covered[pri_mask].mean())
+                else:
+                    priority_coverage_rate = 0.0
+            else:
+                priority_coverage_rate = 0.0
+
+        # --- 连通性：一次性 agent-agent 距离 + BFS ---
         if num_active <= 1:
             fully_connected = True
             unconnected_count = 0
         else:
-            # 构建活跃UAV之间的邻接矩阵
-            adjacency_matrix = np.zeros((num_active, num_active), dtype=bool)
-            for i in range(num_active):
-                for j in range(i + 1, num_active):
-                    agent_i = active_agents[i]
-                    agent_j = active_agents[j]
-                    distance = np.linalg.norm(self.agent_pos[agent_i] - self.agent_pos[agent_j])
-                    if distance <= self.communication_range:
-                        adjacency_matrix[i, j] = True
-                        adjacency_matrix[j, i] = True
+            P = self.agent_pos[active]
+            d2_aa = ((P[:, None, :] - P[None, :, :])**2).sum(-1)
+            adj = d2_aa <= (self.communication_range**2)
+            np.fill_diagonal(adj, False)
 
-            # DFS 检查连通性
-            visited = [False] * num_active
+            # BFS
+            n = adj.shape[0]
+            seen = np.zeros(n, dtype=bool); stack = [0]; seen[0] = True
+            while stack:
+                u = stack.pop()
+                for v in np.nonzero(adj[u])[0]:
+                    if not seen[v]:
+                        seen[v] = True
+                        stack.append(v)
+            fully_connected = bool(seen.all())
+            unconnected_count = int((~seen).sum())
 
-            def dfs(idx):
-                visited[idx] = True
-                for neighbor_idx, connected in enumerate(adjacency_matrix[idx]):
-                    if connected and not visited[neighbor_idx]:
-                        dfs(neighbor_idx)
-
-            dfs(0)
-            fully_connected = all(visited)
-            unconnected_count = visited.count(False)
-
-        # 计算优先目标点覆盖率
-        priority_covered_flags = []
-        for i, tpos in enumerate(self.target_pos):
-            covered = False
-            for agent_idx in self.active_agents:
-                agent_pos = self.agent_pos[agent_idx]
-                if np.linalg.norm(tpos - agent_pos) <= self.coverage_radius:
-                    covered = True
-                    break
-            if i in self.priority_target_indices:
-                priority_covered_flags.append(covered)
-
-        priority_covered_count = sum(priority_covered_flags)
-        total_priority_targets = len(self.priority_target_indices)
-        priority_coverage_rate = priority_covered_count / total_priority_targets if total_priority_targets > 0 else 0
-
-        # 更新最大覆盖率
+        # --- 最大覆盖率（保持你原逻辑） ---
         if fully_connected:
             self.max_coverage_rate = max(self.max_coverage_rate, coverage_rate)
 
         return coverage_rate, fully_connected, self.max_coverage_rate, unconnected_count, priority_coverage_rate
+
 
     # ========== 兼容性方法 ==========
 
@@ -751,7 +742,10 @@ class UAVTopologyEnv(gym.Env):
             pygame.quit()
             self.screen = None
             self.clock = None
-
+        # === 新增：清空轨迹 ===
+        if hasattr(self, "_trails"):
+            for dq in self._trails:
+                dq.clear()
     def render(self):
         """简化的渲染功能"""
         if self.render_mode is None:
@@ -772,41 +766,6 @@ class UAVTopologyEnv(gym.Env):
             pygame.display.flip()
             self.clock.tick(self.metadata['render_fps'])
 
-    # def _draw(self):
-    #     """简化的绘制函数"""
-    #     self.screen.fill((255, 255, 255))
-
-    #     def to_screen(pos):
-    #         x, y = pos
-    #         y = -y  # y 轴翻转
-    #         sx = int((x / self.world_size) * (self.width / 2) + self.width / 2)
-    #         sy = int((y / self.world_size) * (self.height / 2) + self.height / 2)
-    #         return sx, sy
-
-    #     # 绘制目标点
-    #     for target in self.target_pos:
-    #         screen_pos = to_screen(target)
-    #         pygame.draw.circle(self.screen, (255, 0, 0), screen_pos, 5)
-
-    #     # 绘制UAV
-    #     for i in range(self.num_agents):
-    #         screen_pos = to_screen(self.agent_pos[i])
-    #         if i in self.active_agents:
-    #             color = (0, 0, 255)  # 蓝色 - 活跃
-    #         else:
-    #             color = (128, 128, 128)  # 灰色 - 失效
-    #         pygame.draw.circle(self.screen, color, screen_pos, 8)
-
-    #     # 绘制通信连接
-    #     for i in self.active_agents:
-    #         for j in self.active_agents:
-    #             if i >= j:
-    #                 continue
-    #             dist = np.linalg.norm(self.agent_pos[i] - self.agent_pos[j])
-    #             if dist <= self.communication_range:
-    #                 start_pos = to_screen(self.agent_pos[i])
-    #                 end_pos = to_screen(self.agent_pos[j])
-    #                 pygame.draw.line(self.screen, (0, 255, 0), start_pos, end_pos, 2)
     def _draw(self):
         """白色背景 + 网格 + 轨迹 + UAV 图标 + 连通线(黄) + 覆盖圈(实线, 使用 self.coverage_radius)"""
         import math
