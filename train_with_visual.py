@@ -67,7 +67,7 @@ def create_visual_env(config):
     env = UAVTopologyEnv(
         render_mode=env_config.get('render_mode'),
         experiment_type=env_config.get('experiment_type', 'normal'),
-        num_agents=env_config.get('num_agents', 6),
+        num_agents=env_config.get('num_agents', 4),
         num_targets=env_config.get('num_targets', 10),
         max_steps=env_config.get('max_steps', 200),
         min_active_agents=env_config.get('min_active_agents', 3),
