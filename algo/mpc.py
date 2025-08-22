@@ -1,12 +1,13 @@
 """
-MPC算法模块 - CEM/MPPI规划器 + 代价函数
-从原始环境中提取的MPC控制器，独立化处理
+MPC算法模块 - CEM规划器 + 代价函数（加速版）
+- 动力学：动作=加速度（归一化到[-1,1]）
+- CEM：argpartition精英、预分配、float32、热启动、早停
+- 成本评估：每步一次性缓存 agent-agent / agent-target 距离并复用
 """
 
 import numpy as np
 import torch
-import networkx as nx
-from typing import Dict, List, Tuple, Optional
+from typing import Dict
 from dataclasses import dataclass
 
 
@@ -16,308 +17,397 @@ class MPCConfig:
     horizon: int = 5
     dt: float = 0.1
     max_velocity: float = 3.0
+    max_acceleration: float = 1.0
+    damping_factor: float = 0.95
+
     coverage_weight: float = 1.0
     connectivity_weight: float = 0.5
     collision_weight: float = 2.0
     formation_weight: float = 0.3
+    safety_distance: float = 0.1
     use_uncertainty: bool = True
-    
+
     # CEM优化参数
     num_samples: int = 100
     elite_ratio: float = 0.2
     num_iterations: int = 3
 
-    # === NEW: 自适应权重 ===
+    # 自适应权重
     use_adaptive_weights: bool = True
     w_cov_max_scale: float = 3.0      # 覆盖最强增益倍数
     w_conn_boost: float = 3.0         # 断连时乘的因子
     w_col_max_scale: float = 5.0      # 碰撞最强增益倍数
-    safety_distance: float = 0.1      # 判定“危险接近”的距离（和代价函数一致）
 
 
 class MPCController:
     """
-    模型预测控制器
-    使用交叉熵方法(CEM)进行优化
+    模型预测控制器（CEM）
     """
-    
     def __init__(self, config: MPCConfig, world_model=None, device=None):
         self.config = config
-        self.world_model = world_model  # GAT模型或其他世界模型
+        self.world_model = world_model   # 预留：学习世界模型
         self.device = device or torch.device("cpu")
-        
-        # 从配置中提取参数
+
+        # 常用别名
         self.horizon = config.horizon
         self.dt = config.dt
         self.num_samples = config.num_samples
         self.elite_ratio = config.elite_ratio
         self.num_iterations = config.num_iterations
-        
-    def plan(self, state: Dict) -> np.ndarray:
+
+        # 上一轮的均值（热启动）
+        self._prev_mean = None
+
+    # ---------- 工具：距离/连通/成本快函数 ----------
+    def _pairwise_d2(self, P: np.ndarray) -> np.ndarray:
+        """agent-agent 的平方距离矩阵 (n,n)"""
+        return ((P[:, None, :] - P[None, :, :]) ** 2).sum(-1)
+
+    def _adj_from_d2(self, d2: np.ndarray, thr: float) -> np.ndarray:
+        """平方距离 -> 邻接布尔矩阵（去对角）"""
+        A = d2 <= (thr * thr)
+        np.fill_diagonal(A, False)
+        return A
+
+    @staticmethod
+    def _conn_cost_from_adj(adj: np.ndarray) -> float:
+        """连通性检查：0 连通 / 1 不连通"""
+        n = adj.shape[0]
+        if n <= 1:
+            return 0.0
+        seen = np.zeros(n, dtype=bool)
+        stack = [0]
+        seen[0] = True
+        while stack:
+            u = stack.pop()
+            nbrs = np.nonzero(adj[u])[0]
+            for v in nbrs:
+                if not seen[v]:
+                    seen[v] = True
+                    stack.append(v)
+        return 0.0 if seen.all() else 1.0
+
+    @staticmethod
+    def _collision_cost_from_d2(d2_aa: np.ndarray, safety_distance: float) -> float:
+        """碰撞成本：仅对违规对儿开方"""
+        n = d2_aa.shape[0]
+        if n <= 1:
+            return 0.0
+        iu = np.triu_indices(n, 1)
+        d2_u = d2_aa[iu]
+        mask = d2_u < (safety_distance * safety_distance)
+        if not np.any(mask):
+            return 0.0
+        d_viol = np.sqrt(d2_u[mask])
+        pen = (safety_distance - d_viol) ** 2
+        return float(pen.sum())
+
+    @staticmethod
+    def _formation_cost_from_P(P: np.ndarray) -> float:
+        """编队成本：到质心距离的方差"""
+        if P.shape[0] <= 1:
+            return 0.0
+        c = P.mean(axis=0)
+        d = np.linalg.norm(P - c, axis=1)
+        return float(d.var())
+
+    @staticmethod
+    def _coverage_cost_from_d2at(d2_at: np.ndarray, cov_radius_active) -> float:
         """
-        MPC规划：使用CEM优化动作序列
-        
-        Args:
-            state: 当前系统状态，包含positions, velocities, targets等
-            
-        Returns:
-            规划的动作序列 [num_agents * 2]
+        覆盖成本（未覆盖比例）。d2_at: (n_active, m_targets)
+        cov_radius_active: 标量或 (n_active,)
         """
-        positions = state['positions']
-        velocities = state['velocities']
-        targets = state['targets']
-        active_agents = state['active_agents']
-        communication_range = state.get('communication_range', 1.0)
-        coverage_radius = state.get('coverage_radius', 0.5)
-        
-        num_agents = len(positions)
-        action_dim = 2  # [vx, vy]
-        
-        # CEM优化
-        mean = np.zeros((self.horizon, num_agents, action_dim))
-        std = np.ones((self.horizon, num_agents, action_dim)) * 0.5
-        
-        for iteration in range(self.num_iterations):
-            # 采样动作序列
-            samples = []
-            costs = []
-            
-            for _ in range(self.num_samples):
-                # 生成随机动作序列
-                action_sequence = np.random.normal(
-                    mean, std, (self.horizon, num_agents, action_dim)
-                )
-                # 限制动作范围
-                action_sequence = np.clip(action_sequence, -1.0, 1.0)
-                
-                # 评估动作序列
-                cost = self._evaluate_action_sequence(
-                    action_sequence, positions, velocities, targets, 
-                    active_agents, communication_range, coverage_radius
-                )
-                
-                samples.append(action_sequence)
-                costs.append(cost)
-            
-            # 选择精英样本
-            costs = np.array(costs)
-            elite_indices = np.argsort(costs)[:int(self.num_samples * self.elite_ratio)]
-            elite_samples = [samples[i] for i in elite_indices]
-            
-            # 更新分布
-            elite_samples = np.array(elite_samples)
-            mean = np.mean(elite_samples, axis=0)
-            std = np.std(elite_samples, axis=0) + 1e-6  # 避免退化
-        
-        # 返回第一步的最优动作
-        best_action = mean[0].flatten()
-        return best_action
-    
-    def _evaluate_action_sequence(self, action_sequence, positions, velocities, 
-                                targets, active_agents, comm_range, cov_radius):
-        """评估动作序列的成本"""
-        total_cost = 0.0
-        current_pos = positions.copy()
-        current_vel = velocities.copy()
-        
-        for t in range(self.horizon):
-            actions = action_sequence[t]
-            
-            # 使用简化动力学模型预测下一状态
-            next_pos, next_vel = self._predict_next_state(
-                current_pos, current_vel, actions, active_agents
-            )
-            
-            # 计算即时成本
-            step_cost = self._compute_step_cost(
-                next_pos, next_vel, targets, active_agents, comm_range, cov_radius
-            )
-            
-            total_cost += step_cost * (0.9 ** t)  # 时间折扣
-            
-            # 更新状态
-            current_pos = next_pos
-            current_vel = next_vel
-        
-        return total_cost
-    
-    def _predict_next_state(self, positions, velocities, actions, active_agents):
-        """使用简化动力学模型预测下一状态"""
-        next_pos = positions.copy()
-        next_vel = velocities.copy()
-        
-        for i, agent_idx in enumerate(active_agents):
-            if agent_idx < len(actions):
-                # 简化的动力学：直接速度控制
-                action = actions[agent_idx]
-                next_vel[agent_idx] = action * self.config.max_velocity
-                next_pos[agent_idx] += next_vel[agent_idx] * self.dt
-        
-        return next_pos, next_vel
-    
-    # === 权重计算器，自适应计算权重 ===
-    def _get_adaptive_weights(self, positions, targets, active_agents, comm_range, cov_radius):
-        # 基础权重
-        wc = self.config.coverage_weight
-        wcon = self.config.connectivity_weight
-        wcol = self.config.collision_weight
-        wform = self.config.formation_weight
+        if d2_at.size == 0:
+            return 0.0
+        r = np.asarray(cov_radius_active, dtype=np.float32)
+        if r.ndim == 0:
+            covered = (d2_at <= (r * r)).any(axis=0)
+        else:
+            covered = (d2_at <= (r[:, None] ** 2)).any(axis=0)
+        return float(1.0 - covered.mean())
+
+    # ---------- 自适应权重（用缓存的距离矩阵） ----------
+    def _get_adaptive_weights_cached(
+        self,
+        next_pos: np.ndarray,
+        P_active: np.ndarray,
+        d2_aa: np.ndarray,
+        adj_aa: np.ndarray,
+        d2_at: np.ndarray,
+        cov_r_active,
+        comm_range: float,
+    ):
+        """用缓存矩阵计算自适应权重（无 networkx）"""
+        wc = float(self.config.coverage_weight)
+        wcon = float(self.config.connectivity_weight)
+        wcol = float(self.config.collision_weight)
+        wform = float(self.config.formation_weight)
 
         if not getattr(self.config, "use_adaptive_weights", False):
             return wc, wcon, wcol, wform
 
-        # 1) 覆盖率估计：未覆盖占比，越高→覆盖权重越大
-        uncovered_ratio = MPCCostFunctions.compute_coverage_cost(
-            positions, targets, active_agents, cov_radius
-        )  # [0,1]
-        wc = wc * (1.0 + (self.config.w_cov_max_scale - 1.0) * uncovered_ratio)
+        # 覆盖：未覆盖比例 [0,1]
+        uncovered = self._coverage_cost_from_d2at(d2_at, cov_r_active)
+        wc = wc * (1.0 + (self.config.w_cov_max_scale - 1.0) * uncovered)
 
-        # 2) 连通性：断连→显著放大
-        import networkx as nx
-        G = nx.Graph()
-        for a in active_agents:
-            G.add_node(a)
-        for i, ai in enumerate(active_agents):
-            for j, aj in enumerate(active_agents):
-                if i >= j: 
-                    continue
-                if ai < len(positions) and aj < len(positions):
-                    if np.linalg.norm(positions[ai] - positions[aj]) <= comm_range:
-                        G.add_edge(ai, aj)
-        if not nx.is_connected(G):
+        # 连通：断连则放大
+        conn_cost = self._conn_cost_from_adj(adj_aa)  # 0 or 1
+        if conn_cost > 0.5:
             wcon = wcon * self.config.w_conn_boost
 
-        # 3) 最近距离：越接近越放大碰撞权重
-        min_d = np.inf
-        for i, ai in enumerate(active_agents):
-            for j, aj in enumerate(active_agents):
-                if i >= j:
-                    continue
-                if ai < len(positions) and aj < len(positions):
-                    d = np.linalg.norm(positions[ai] - positions[aj])
-                    if d < min_d:
-                        min_d = d
-        if np.isfinite(min_d):
-            # 小于安全距离→按 (safety/min_d) 比例放大，且有上限
-            ratio = max(1.0, self.config.safety_distance / max(1e-6, min_d))
-            wcol = min(wcol * ratio, wcol * self.config.w_col_max_scale)
+        # 最近距离：越近权重越大
+        sd = float(self.config.safety_distance)
+        n = d2_aa.shape[0]
+        if n > 1:
+            iu = np.triu_indices(n, 1)
+            d2_u = d2_aa[iu]
+            if d2_u.size > 0:
+                min_d2 = d2_u.min()
+                if np.isfinite(min_d2):
+                    min_d = np.sqrt(max(0.0, min_d2))
+                    ratio = max(1.0, sd / max(1e-6, min_d))
+                    wcol = min(wcol * ratio, wcol * self.config.w_col_max_scale)
 
         return wc, wcon, wcol, wform
 
-    def _compute_step_cost(self, positions, velocities, targets, active_agents, 
-                       comm_range, cov_radius):
-        cost = 0.0
-
+    # ---------- CEM 主过程 ----------
+    def plan(self, state: Dict) -> np.ndarray:
         """
-        自适应获取权重
+        返回当前时刻的控制（第1步动作），形状 [num_agents*2]
         """
-        w_cov, w_conn, w_col, w_form = self._get_adaptive_weights(
-            positions, targets, active_agents, comm_range, cov_radius
-        )
+        positions = state['positions'].astype(np.float32, copy=False)
+        velocities = state['velocities'].astype(np.float32, copy=False)
+        targets = state['targets'].astype(np.float32, copy=False)
+        active_agents = state['active_agents']
+        comm_R = float(state.get('communication_range', 1.0))
+        cov_R = state.get('coverage_radius', 0.5)
 
-        coverage_cost = self._compute_coverage_cost(positions, targets, active_agents, cov_radius)
-        cost += coverage_cost * w_cov
+        N = len(positions)
+        action_dim = 2
+        H, S = self.horizon, self.num_samples
+        K = max(1, int(S * self.elite_ratio))
 
-        connectivity_cost = self._compute_connectivity_cost(positions, active_agents, comm_range)
-        cost += connectivity_cost * w_conn
+        mean = np.zeros((H, N, action_dim), dtype=np.float32)
+        std  = np.full((H, N, action_dim), 0.5, dtype=np.float32)
 
-        collision_cost = self._compute_collision_cost(positions, active_agents)
-        cost += collision_cost * w_col
+        # 滚动热启动
+        if self._prev_mean is not None and self._prev_mean.shape == mean.shape:
+            mean = np.roll(self._prev_mean, -1, axis=0)
+            mean[-1].fill(0.0)
 
-        formation_cost = self._compute_formation_cost(positions, active_agents)
-        cost += formation_cost * w_form
+        samples = np.empty((S, H, N, action_dim), dtype=np.float32)
+        costs   = np.empty((S,), dtype=np.float32)
+        rng = np.random.default_rng()
 
-        return cost
+        elite_cost_prev = None
+        for _ in range(self.num_iterations):
+            # 采样 + 评估
+            for s in range(S):
+                samples[s] = np.clip(
+                    rng.normal(loc=mean, scale=std, size=mean.shape),
+                    -1.0, 1.0
+                )
+                costs[s] = self._evaluate_action_sequence_fast(
+                    samples[s], positions, velocities, targets, active_agents, comm_R, cov_R
+                )
+
+            # 选精英（线性时间）
+            elite_idx = np.argpartition(costs, K - 1)[:K]
+            elite = samples[elite_idx]   # (K,H,N,2)
+            mean = elite.mean(axis=0)
+            std  = elite.std(axis=0) + 1e-6
+
+            # 早停
+            elite_cost = float(costs[elite_idx].mean())
+            if elite_cost_prev is not None and (elite_cost_prev - elite_cost) < 1e-3:
+                break
+            elite_cost_prev = elite_cost
+
+        self._prev_mean = mean.copy()
+        return mean[0].reshape(-1)
+
+    # ---------- 快速序列评估：一次缓存，多处复用 ----------
+    def _evaluate_action_sequence_fast(
+        self,
+        action_sequence: np.ndarray,
+        positions: np.ndarray,
+        velocities: np.ndarray,
+        targets: np.ndarray,
+        active_agents,
+        comm_range: float,
+        cov_radius,
+    ) -> float:
+        total_cost = 0.0
+        gamma = 0.9
+
+        # 活跃索引与 targets（float32）
+        idx = np.array(list(active_agents), dtype=int)
+        T = np.asarray(targets, dtype=np.float32)
+
+        # 覆盖半径对齐活跃索引（允许标量或数组）
+        cov_r_active = cov_radius
+        if isinstance(cov_radius, (list, tuple, np.ndarray)):
+            rr = np.asarray(cov_radius, dtype=np.float32).reshape(-1)
+            if rr.size >= positions.shape[0]:
+                cov_r_active = rr[idx]
+            else:
+                cov_r_active = float(rr[0])
+        else:
+            cov_r_active = float(cov_radius)
+
+        current_pos = positions.copy()
+        current_vel = velocities.copy()
+
+        for t in range(self.horizon):
+            actions = action_sequence[t]  # (N,2)
+
+            # 动力学推进（动作=加速度）
+            next_pos, next_vel = self._predict_next_state(
+                current_pos, current_vel, actions, active_agents
+            )
+
+            # 取活跃子集
+            P = next_pos[idx].astype(np.float32, copy=False)
+
+            # 一次性距离/邻接
+            d2_aa = self._pairwise_d2(P)                 # (n,n)
+            adj_aa = self._adj_from_d2(d2_aa, comm_range)
+            d2_at = ((P[:, None, :] - T[None, :, :])**2).sum(-1) if T.size > 0 else np.zeros((P.shape[0], 0), np.float32)
+
+            # 自适应权重（缓存矩阵）
+            w_cov, w_conn, w_col, w_form = self._get_adaptive_weights_cached(
+                next_pos, P, d2_aa, adj_aa, d2_at, cov_r_active, comm_range
+            )
+
+            # 成本（全部复用缓存）
+            conn_cost = self._conn_cost_from_adj(adj_aa)                                   # 0/1
+            col_cost  = self._collision_cost_from_d2(d2_aa, self.config.safety_distance)
+            form_cost = self._formation_cost_from_P(P)
+            cov_cost  = self._coverage_cost_from_d2at(d2_at, cov_r_active)
+
+            step_cost = cov_cost * w_cov + conn_cost * w_conn + col_cost * w_col + form_cost * w_form
+            total_cost += step_cost * (gamma ** t)
+
+            current_pos, current_vel = next_pos, next_vel
+
+        return float(total_cost)
+
+    # ---------- 加速度动力学 ----------
+    def _predict_next_state(self, positions, velocities, actions, active_agents):
+        """
+        Acceleration dynamics:
+            a_norm ∈ [-1,1]^2 → a = a_norm * max_acc
+            v_{t+1} = (v_t + a*dt) * damping
+            x_{t+1} = x_t + v_{t+1} * dt
+        并对 v 做一次软限速到 max_velocity。
+        """
+        dt = float(self.config.dt)
+        damp = float(self.config.damping_factor)
+        a_max = float(self.config.max_acceleration)
+        v_max = float(self.config.max_velocity)
+
+        next_pos = positions.copy()
+        next_vel = velocities.copy()
+
+        act = np.asarray(actions, dtype=np.float32)
+        if act.ndim == 1:
+            act = act.reshape(-1, 2)
+
+        for _, agent_idx in enumerate(active_agents):
+            if agent_idx >= len(next_pos):
+                continue
+            a_norm = act[agent_idx] if agent_idx < act.shape[0] else np.zeros(2, dtype=np.float32)
+            a = np.clip(a_norm, -1.0, 1.0) * a_max
+
+            v_new = (next_vel[agent_idx] + a * dt) * damp
+            spd = np.linalg.norm(v_new)
+            if spd > v_max and spd > 1e-9:
+                v_new = v_new * (v_max / spd)
+
+            next_vel[agent_idx] = v_new
+            next_pos[agent_idx] = next_pos[agent_idx] + v_new * dt
+
+        return next_pos, next_vel
 
 
-
+# ---------- 备份：向量化成本函数集合（回退/复用） ----------
 class MPCCostFunctions:
-    """MPC成本函数集合"""
-    
     @staticmethod
     def compute_coverage_cost(positions, targets, active_agents, cov_radius):
-        """计算覆盖成本"""
-        uncovered_targets = 0
-        
-        for target in targets:
-            covered = False
-            for agent_idx in active_agents:
-                if agent_idx < len(positions):
-                    dist = np.linalg.norm(positions[agent_idx] - target)
-                    if dist <= cov_radius:
-                        covered = True
-                        break
-            if not covered:
-                uncovered_targets += 1
-        
-        return uncovered_targets / len(targets) if len(targets) > 0 else 0
-    
+        """未覆盖比例 ∈ [0,1]（向量化）"""
+        if targets is None or len(targets) == 0:
+            return 0.0
+        idx = np.array(list(active_agents), dtype=int)
+        if idx.size == 0:
+            return 1.0
+        idx = idx[idx < len(positions)]
+        if idx.size == 0:
+            return 1.0
+
+        A = positions[idx].astype(np.float32, copy=False)   # (n,2)
+        T = np.asarray(targets, dtype=np.float32)           # (m,2)
+        d2 = ((A[:, None, :] - T[None, :, :]) ** 2).sum(-1)
+
+        r = np.asarray(cov_radius, dtype=np.float32)
+        if r.ndim == 0:
+            covered = (d2 <= (r * r)).any(axis=0)
+        else:
+            r = r.reshape(-1)
+            r = r[idx] if r.size >= positions.shape[0] else r
+            covered = (d2 <= (r[:, None] ** 2)).any(axis=0)
+        return float(1.0 - covered.mean())
+
     @staticmethod
     def compute_connectivity_cost(positions, active_agents, comm_range):
-        """计算连通性成本"""
-        if len(active_agents) <= 1:
-            return 0
-        
-        # 构建连通图
-        G = nx.Graph()
-        for agent_idx in active_agents:
-            G.add_node(agent_idx)
-        
-        for i, agent_i in enumerate(active_agents):
-            for j, agent_j in enumerate(active_agents):
-                if i >= j:
-                    continue
-                if agent_i < len(positions) and agent_j < len(positions):
-                    dist = np.linalg.norm(positions[agent_i] - positions[agent_j])
-                    if dist <= comm_range:
-                        G.add_edge(agent_i, agent_j)
-        
-        # 连通性惩罚
-        if not nx.is_connected(G):
-            return 10.0  # 高惩罚
-        else:
+        """0 连通 / 1 不连通（NumPy + BFS）"""
+        idx = np.array(list(active_agents), dtype=int)
+        if idx.size <= 1:
             return 0.0
-    
+        P = positions[idx]
+        d2 = ((P[:, None, :] - P[None, :, :]) ** 2).sum(-1)
+        adj = d2 <= (comm_range * comm_range)
+        np.fill_diagonal(adj, False)
+        # BFS
+        n = adj.shape[0]
+        seen = np.zeros(n, dtype=bool); stack = [0]; seen[0] = True
+        while stack:
+            u = stack.pop()
+            for v in np.nonzero(adj[u])[0]:
+                if not seen[v]:
+                    seen[v] = True
+                    stack.append(v)
+        return 0.0 if seen.all() else 1.0
+
     @staticmethod
-    def compute_collision_cost(positions, active_agents):
-        """计算碰撞成本"""
-        collision_cost = 0.0
-        min_distance = 0.1  # 最小安全距离
-        
-        for i, agent_i in enumerate(active_agents):
-            for j, agent_j in enumerate(active_agents):
-                if i >= j:
-                    continue
-                if agent_i < len(positions) and agent_j < len(positions):
-                    dist = np.linalg.norm(positions[agent_i] - positions[agent_j])
-                    if dist < min_distance:
-                        collision_cost += (min_distance - dist) ** 2
-        
-        return collision_cost
-    
+    def compute_collision_cost(positions, active_agents, safety_distance=0.1):
+        """碰撞成本（仅违规对儿）"""
+        idx = np.array(list(active_agents), dtype=int)
+        if idx.size <= 1:
+            return 0.0
+        P = positions[idx]
+        d2 = ((P[:, None, :] - P[None, :, :]) ** 2).sum(-1)
+        iu = np.triu_indices(d2.shape[0], 1)
+        d2_u = d2[iu]
+        mask = d2_u < (safety_distance * safety_distance)
+        if not np.any(mask):
+            return 0.0
+        d_viol = np.sqrt(d2_u[mask])
+        pen = (safety_distance - d_viol) ** 2
+        return float(pen.sum())
+
     @staticmethod
     def compute_formation_cost(positions, active_agents):
-        """计算编队成本"""
-        if len(active_agents) <= 1:
-            return 0
-        
-        # 计算质心
-        centroid = np.mean([positions[i] for i in active_agents if i < len(positions)], axis=0)
-        
-        # 计算到质心的距离方差（鼓励紧凑编队）
-        distances = []
-        for agent_idx in active_agents:
-            if agent_idx < len(positions):
-                dist = np.linalg.norm(positions[agent_idx] - centroid)
-                distances.append(dist)
-        
-        if len(distances) > 0:
-            return np.var(distances)
-        else:
-            return 0
+        """编队成本（质心方差）"""
+        idx = np.array(list(active_agents), dtype=int)
+        if idx.size <= 1:
+            return 0.0
+        P = positions[idx]
+        c = P.mean(axis=0)
+        d = np.linalg.norm(P - c, axis=1)
+        return float(d.var())
 
 
-# 将成本函数方法绑定到MPC控制器（作为实例方法）
+# 兼容：把备份成本函数绑定为方法（如需旧接口）
 def _compute_coverage_cost(self, positions, targets, active_agents, cov_radius):
     return MPCCostFunctions.compute_coverage_cost(positions, targets, active_agents, cov_radius)
 
@@ -325,12 +415,11 @@ def _compute_connectivity_cost(self, positions, active_agents, comm_range):
     return MPCCostFunctions.compute_connectivity_cost(positions, active_agents, comm_range)
 
 def _compute_collision_cost(self, positions, active_agents):
-    return MPCCostFunctions.compute_collision_cost(positions, active_agents)
+    return MPCCostFunctions.compute_collision_cost(positions, active_agents, self.config.safety_distance)
 
 def _compute_formation_cost(self, positions, active_agents):
     return MPCCostFunctions.compute_formation_cost(positions, active_agents)
 
-# 绑定方法到类
 MPCController._compute_coverage_cost = _compute_coverage_cost
 MPCController._compute_connectivity_cost = _compute_connectivity_cost
 MPCController._compute_collision_cost = _compute_collision_cost
