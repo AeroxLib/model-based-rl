@@ -27,6 +27,13 @@ class MPCConfig:
     elite_ratio: float = 0.2
     num_iterations: int = 3
 
+    # === NEW: 自适应权重 ===
+    use_adaptive_weights: bool = True
+    w_cov_max_scale: float = 3.0      # 覆盖最强增益倍数
+    w_conn_boost: float = 3.0         # 断连时乘的因子
+    w_col_max_scale: float = 5.0      # 碰撞最强增益倍数
+    safety_distance: float = 0.1      # 判定“危险接近”的距离（和代价函数一致）
+
 
 class MPCController:
     """
@@ -148,28 +155,80 @@ class MPCController:
         
         return next_pos, next_vel
     
+    # === 权重计算器，自适应计算权重 ===
+    def _get_adaptive_weights(self, positions, targets, active_agents, comm_range, cov_radius):
+        # 基础权重
+        wc = self.config.coverage_weight
+        wcon = self.config.connectivity_weight
+        wcol = self.config.collision_weight
+        wform = self.config.formation_weight
+
+        if not getattr(self.config, "use_adaptive_weights", False):
+            return wc, wcon, wcol, wform
+
+        # 1) 覆盖率估计：未覆盖占比，越高→覆盖权重越大
+        uncovered_ratio = MPCCostFunctions.compute_coverage_cost(
+            positions, targets, active_agents, cov_radius
+        )  # [0,1]
+        wc = wc * (1.0 + (self.config.w_cov_max_scale - 1.0) * uncovered_ratio)
+
+        # 2) 连通性：断连→显著放大
+        import networkx as nx
+        G = nx.Graph()
+        for a in active_agents:
+            G.add_node(a)
+        for i, ai in enumerate(active_agents):
+            for j, aj in enumerate(active_agents):
+                if i >= j: 
+                    continue
+                if ai < len(positions) and aj < len(positions):
+                    if np.linalg.norm(positions[ai] - positions[aj]) <= comm_range:
+                        G.add_edge(ai, aj)
+        if not nx.is_connected(G):
+            wcon = wcon * self.config.w_conn_boost
+
+        # 3) 最近距离：越接近越放大碰撞权重
+        min_d = np.inf
+        for i, ai in enumerate(active_agents):
+            for j, aj in enumerate(active_agents):
+                if i >= j:
+                    continue
+                if ai < len(positions) and aj < len(positions):
+                    d = np.linalg.norm(positions[ai] - positions[aj])
+                    if d < min_d:
+                        min_d = d
+        if np.isfinite(min_d):
+            # 小于安全距离→按 (safety/min_d) 比例放大，且有上限
+            ratio = max(1.0, self.config.safety_distance / max(1e-6, min_d))
+            wcol = min(wcol * ratio, wcol * self.config.w_col_max_scale)
+
+        return wc, wcon, wcol, wform
+
     def _compute_step_cost(self, positions, velocities, targets, active_agents, 
-                          comm_range, cov_radius):
-        """计算单步成本"""
+                       comm_range, cov_radius):
         cost = 0.0
-        
-        # 1. 覆盖成本
+
+        """
+        自适应获取权重
+        """
+        w_cov, w_conn, w_col, w_form = self._get_adaptive_weights(
+            positions, targets, active_agents, comm_range, cov_radius
+        )
+
         coverage_cost = self._compute_coverage_cost(positions, targets, active_agents, cov_radius)
-        cost += coverage_cost * self.config.coverage_weight
-        
-        # 2. 连通性成本
+        cost += coverage_cost * w_cov
+
         connectivity_cost = self._compute_connectivity_cost(positions, active_agents, comm_range)
-        cost += connectivity_cost * self.config.connectivity_weight
-        
-        # 3. 碰撞成本
+        cost += connectivity_cost * w_conn
+
         collision_cost = self._compute_collision_cost(positions, active_agents)
-        cost += collision_cost * self.config.collision_weight
-        
-        # 4. 编队成本
+        cost += collision_cost * w_col
+
         formation_cost = self._compute_formation_cost(positions, active_agents)
-        cost += formation_cost * self.config.formation_weight
-        
+        cost += formation_cost * w_form
+
         return cost
+
 
 
 class MPCCostFunctions:
