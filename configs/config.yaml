@@ -2,7 +2,7 @@
 
 # 环境配置
 environment:
-  num_agents: 6
+  num_agents: 4
   num_targets: 10
   max_steps: 200
   world_size: 1.0
