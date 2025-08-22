@@ -17,6 +17,48 @@ from algo.mappo import MAPPO, MAPPOConfig
 from utils import load_config, set_seed, get_device, Logger
 
 
+# ==== Residual Gate ====
+def compute_residual_alpha(state, k_neighbors=0.35, k_targets=0.55, base=0.10,
+                           target_radius_mult=2.0, target_cap=5):
+    """
+    基于当前状态的启发式门控:
+      - 邻居多(更稳的连通) → α↑
+      - 附近目标密度高(更值得探索) → α↑
+    """
+    positions = state['positions']        # (N,2)
+    targets   = state['targets']          # (M,2)
+    comm_R    = float(state.get('communication_range', 1.0))
+    cov_R     = float(state.get('coverage_radius', 0.5))
+    N = len(positions)
+
+    # 预计算：邻居度（归一化到 [0,1]）
+    deg_norm = []
+    for i in range(N):
+        cnt = 0
+        for j in range(N):
+            if i == j: 
+                continue
+            if np.linalg.norm(positions[i] - positions[j]) <= comm_R:
+                cnt += 1
+        deg_norm.append(cnt / max(1, N - 1))
+    deg_norm = np.array(deg_norm, dtype=np.float32)
+
+    # 预计算：附近目标密度（半径 target_radius_mult * cov_R 内的数量，归一化截断）
+    target_norm = []
+    R = target_radius_mult * cov_R
+    for i in range(N):
+        cnt = 0
+        for t in targets:
+            if np.linalg.norm(positions[i] - t) <= R:
+                cnt += 1
+        target_norm.append(min(1.0, cnt / float(target_cap)))
+    target_norm = np.array(target_norm, dtype=np.float32)
+
+    alpha = base + k_neighbors * deg_norm + k_targets * target_norm
+    alpha = np.clip(alpha, 0.0, 1.0)
+    return alpha  # shape (N,)
+
+
 def create_visual_env(config):
     """创建带可视化的环境"""
     env_config = config['environment'].copy()
@@ -123,8 +165,10 @@ def run_visual_training(mode='hybrid', episodes=10, render_speed=0.1):
                     
                     # 混合：MPC + RL残差
                     residual_scale = config['training'].get('residual_scale', 0.3)
-                    final_actions = mpc_actions + rl_actions * residual_scale
+                    alpha = compute_residual_alpha(state)          # 形状 (N,)
+                    final_actions = mpc_actions + (alpha[:, None] * rl_actions) * residual_scale
                     final_actions = np.clip(final_actions, -1.0, 1.0)
+
                     
                     actions = {agent: final_actions[i] for i, agent in enumerate(env.agents)}
                 
