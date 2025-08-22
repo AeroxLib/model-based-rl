@@ -1,0 +1,226 @@
+# 大规模智能体配置文件
+# 支持50-200个UAV的大规模仿真
+
+# 环境配置
+environment:
+  num_agents: 50              # 大规模智能体数量
+  num_targets: 100            # 大规模目标数量
+  max_steps: 300              # 更长的episode
+  world_size: 5.0             # 更大的世界
+  max_speed: 3.0
+  communication_range: 1.5    # 稍大的通信范围
+  coverage_radius: 0.8        # 稍大的覆盖半径
+  dt: 0.1
+  experiment_type: "normal"
+  min_active_agents: 10       # 最少活跃智能体
+  render_mode: null           # 大规模时不渲染
+
+# 分层控制配置
+hierarchical:
+  enabled: true
+  max_cluster_size: 8         # 每个子群最大8个智能体
+  min_cluster_size: 3         # 每个子群最少3个智能体
+  overlap_ratio: 0.1          # 减少重叠
+  coordination_range: 2.5     # 子群间协调范围
+  reclustering_interval: 100  # 重新聚类间隔
+
+# 稀疏GAT配置
+sparse_gat:
+  enabled: true
+  max_neighbors: 6            # 每个智能体最多6个邻居
+  use_hierarchical: true      # 启用分层处理
+  hidden_size: 64
+  heads: 4
+  dropout: 0.1
+
+# 观察空间压缩配置
+observation_compression:
+  enabled: true
+  max_neighbors: 6            # 观察中最多6个邻居
+  max_targets: 15             # 观察中最多15个目标
+  use_pca: true               # 启用PCA压缩
+  pca_components: 12          # PCA主成分数量
+  local_range: 2.0            # 局部观察范围
+  global_sample_ratio: 0.05   # 全局采样比例
+
+# 训练配置
+training:
+  mode: "hybrid"
+  total_episodes: 5000        # 减少训练轮数
+  max_episode_steps: 300
+  seed: 42
+  
+  # 混合模式参数
+  residual_scale: 0.2         # 减少残差比例
+  mpc_weight: 0.8             # 增加MPC权重
+  
+  # 评估参数
+  eval_interval: 200          # 减少评估频率
+  eval_episodes: 5            # 减少评估episode数
+  
+  # 保存参数
+  save_interval: 1000         # 减少保存频率
+  save_dir: "./ckpts_large"
+  
+  # 日志参数
+  log_interval: 50            # 减少日志频率
+  log_dir: "./logs_large"
+
+# MPC算法配置（优化大规模）
+mpc:
+  horizon: 3                  # 减少预测步长
+  dt: 0.1
+  max_velocity: 3.0
+  
+  # 成本函数权重
+  coverage_weight: 1.0
+  connectivity_weight: 0.3    # 减少连通性权重
+  collision_weight: 2.0
+  formation_weight: 0.1       # 减少编队权重
+  use_uncertainty: false      # 关闭不确定性
+  
+  # CEM优化参数（减少计算量）
+  num_samples: 50             # 减少采样数量
+  elite_ratio: 0.3            # 增加精英比例
+  num_iterations: 2           # 减少迭代次数
+
+# MAPPO算法配置（优化大规模）
+mappo:
+  # 网络参数
+  hidden_size: 128            # 减少网络大小
+  lr_actor: 1e-4              # 降低学习率
+  lr_critic: 1e-4
+  
+  # PPO参数
+  clip_ratio: 0.2
+  entropy_coef: 0.005         # 减少熵系数
+  value_loss_coef: 0.5
+  max_grad_norm: 0.5
+  
+  # 训练参数
+  ppo_epochs: 5               # 减少PPO轮数
+  mini_batch_size: 128        # 增加批大小
+  buffer_size: 1024           # 减少缓冲区大小
+  gamma: 0.99
+  gae_lambda: 0.95
+  
+  # 其他参数
+  use_gae: true
+  use_value_norm: true
+
+# GAT网络配置（稀疏版本）
+gat:
+  uav_features: 4
+  target_features: 2
+  hidden_size: 64
+  heads: 4
+  dropout: 0.1
+  max_neighbors: 6            # 限制邻居数量
+  use_sparse: true            # 启用稀疏GAT
+
+# 奖励系统配置（简化）
+rewards:
+  connectivity_weight: 1.0    # 减少连通性权重
+  coverage_weight: 10.0       # 减少覆盖权重
+  topology_weight: 2.0        # 减少拓扑权重
+  boundary_weight: 0.5        # 减少边界权重
+  critical_connection_weight: 0.2
+  unique_coverage_weight: 8.0
+  priority_coverage_weight: 12.0
+
+# 拓扑实验配置
+topology:
+  normal_probability: 0.80    # 增加正常概率
+  loss_probability: 0.15      # 减少失效概率
+  addition_probability: 0.05  # 减少添加概率
+  priority_targets_ratio: 0.3 # 减少优先目标比例
+
+# 速度限制配置（简化）
+speed_limits:
+  max_base_speed: 1.2         # 稍微增加基础速度
+  connectivity_speed_factor: 0.3  # 减少连通性影响
+  min_speed_limit: 0.3
+  max_acceleration: 0.5
+  damping_factor: 0.9
+
+# 评估配置
+evaluation:
+  num_episodes: 20            # 减少评估episode
+  max_episode_steps: 300
+  save_trajectories: false    # 关闭轨迹保存
+  save_plots: true
+  output_dir: "./results_large"
+  compute_detailed_metrics: false  # 关闭详细指标
+  save_raw_data: false        # 关闭原始数据保存
+
+# 设备配置
+device:
+  prefer_gpu: true
+  mixed_precision: true       # 启用混合精度
+  
+# 性能优化配置
+performance:
+  # 并行处理
+  num_workers: 4              # 数据加载并行度
+  pin_memory: true            # 固定内存
+  
+  # 内存优化
+  gradient_accumulation_steps: 2  # 梯度累积
+  max_memory_usage: 0.8       # 最大内存使用率
+  
+  # 计算优化
+  use_compiled_model: true    # 使用编译模型
+  enable_profiling: false     # 关闭性能分析
+
+# 大规模实验预设
+presets:
+  # 50个智能体
+  medium_scale:
+    environment:
+      num_agents: 50
+      num_targets: 100
+      world_size: 5.0
+    hierarchical:
+      max_cluster_size: 8
+    
+  # 100个智能体
+  large_scale:
+    environment:
+      num_agents: 100
+      num_targets: 200
+      world_size: 8.0
+    hierarchical:
+      max_cluster_size: 10
+    observation_compression:
+      max_neighbors: 4
+      max_targets: 10
+    
+  # 200个智能体（极大规模）
+  ultra_scale:
+    environment:
+      num_agents: 200
+      num_targets: 400
+      world_size: 12.0
+    hierarchical:
+      max_cluster_size: 12
+    observation_compression:
+      max_neighbors: 3
+      max_targets: 8
+    mpc:
+      horizon: 2
+      num_samples: 30
+    mappo:
+      hidden_size: 64
+      buffer_size: 512
+    
+  # 性能测试
+  performance_test:
+    environment:
+      num_agents: 20
+      num_targets: 40
+      max_steps: 100
+    training:
+      total_episodes: 100
+      eval_interval: 50
+    performance:
+      enable_profiling: true

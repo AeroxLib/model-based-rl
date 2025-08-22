@@ -1,0 +1,141 @@
+# 可扩展UAV训练配置文件
+
+# 环境配置
+environment:
+  render_mode: null
+  experiment_type: "normal"
+  
+  # 基础规模（可通过命令行参数覆盖）
+  num_agents: 15
+  num_targets: 30
+  world_size: 2.5
+  
+  # 物理参数
+  max_speed: 3.0
+  communication_range: 0.7
+  coverage_radius: 0.35
+  dt: 0.1
+  
+  # Episode参数
+  max_steps: 200
+  min_active_agents: 3
+  max_active_agents: null
+
+# 训练配置
+training:
+  seed: 42
+  
+  # 基础训练参数
+  total_episodes: 1000
+  max_episode_steps: 200
+  
+  # 混合模式参数
+  residual_scale: 0.3
+  mpc_weight: 0.7
+  
+  # 评估参数
+  eval_interval: 50
+  eval_episodes: 10
+  
+  # 保存参数
+  save_interval: 200
+  save_dir: "./ckpts_scalable"
+  
+  # 日志参数
+  log_interval: 10
+  
+  # 可扩展参数
+  use_enhanced_controller: true
+  large_scale_threshold: 8
+  max_neighbors: 4
+  max_targets: 8
+  compression_enabled: true
+
+# GAT网络配置
+gat:
+  uav_features: 4
+  target_features: 2
+  hidden_size: 64
+  heads: 4
+  dropout: 0.1
+
+# MPC配置
+mpc:
+  horizon: 5
+  num_samples: 100
+  elite_ratio: 0.1
+  noise_std: 0.5
+  
+  # 权重参数
+  coverage_weight: 10.0
+  connectivity_weight: 5.0
+  collision_weight: 20.0
+  formation_weight: 2.0
+  
+  # 约束参数
+  max_acceleration: 2.0
+  min_distance: 0.2
+
+# MAPPO配置
+mappo:
+  # 学习率
+  lr: 3e-4
+  eps: 1e-5
+  
+  # 网络结构
+  hidden_size: 64
+  activation: "tanh"
+  use_orthogonal_init: true
+  use_ReLU: false
+  
+  # 归一化
+  use_popart: false
+  use_valuenorm: true
+  use_feature_normalization: true
+  
+  # 循环网络
+  use_recurrent_policy: false
+  recurrent_N: 1
+  use_naive_recurrent_policy: false
+  
+  # 梯度裁剪
+  use_max_grad_norm: true
+  max_grad_norm: 10.0
+  
+  # PPO参数
+  entropy_coef: 0.01
+  value_loss_coef: 1
+  use_clipped_value_loss: true
+  clip_param: 0.2
+  
+  # 训练参数
+  num_mini_batch: 1
+  ppo_epoch: 15
+  
+  # GAE参数
+  use_gae: true
+  gamma: 0.99
+  gae_lambda: 0.95
+  
+  # 其他
+  use_proper_time_limits: false
+  use_huber_loss: true
+  use_value_active_masks: true
+  huber_delta: 10.0
+
+# 设备配置
+device:
+  prefer_gpu: true
+  gpu_id: 0
+
+# 日志配置
+logging:
+  level: "INFO"
+  save_logs: true
+  log_dir: "./logs_scalable"
+  
+# 可视化配置
+visualization:
+  enabled: true
+  save_videos: false
+  video_dir: "./videos_scalable"

@@ -1,0 +1,190 @@
+# 混合UAV拓扑控制系统配置文件
+
+# 环境配置
+environment:
+  num_agents: 6
+  num_targets: 10
+  max_steps: 200
+  world_size: 1.0
+  max_speed: 3.0
+  communication_range: 1.0
+  coverage_radius: 0.5
+  dt: 0.1
+  experiment_type: "normal"  # "normal", "probabilistic"
+  min_active_agents: 3
+  render_mode: human  # "human", "rgb_array", null
+
+# 训练配置
+training:
+  mode: "hybrid"  # "mpc", "rl", "hybrid"
+  total_episodes: 10000
+  max_episode_steps: 200
+  seed: 42
+  
+  # 混合模式参数
+  residual_scale: 0.3
+  mpc_weight: 0.7
+  
+  # 评估参数
+  eval_interval: 100
+  eval_episodes: 10
+  
+  # 保存参数
+  save_interval: 500
+  save_dir: "./ckpts"
+  
+  # 日志参数
+  log_interval: 10
+  log_dir: "./logs"
+  
+  # 演示学习参数
+  collect_demonstrations: false
+  demonstration_episodes: 1000
+  use_demonstrations: false
+
+# MPC算法配置
+mpc:
+  horizon: 5
+  dt: 0.1
+  max_velocity: 3.0
+  
+  # 成本函数权重
+  coverage_weight: 1.0
+  connectivity_weight: 0.5
+  collision_weight: 2.0
+  formation_weight: 0.3
+  use_uncertainty: true
+  
+  # CEM优化参数
+  num_samples: 100
+  elite_ratio: 0.2
+  num_iterations: 3
+
+# MAPPO算法配置
+mappo:
+  # 网络参数
+  hidden_size: 256
+  lr_actor: 3.0e-4
+  lr_critic: 3.0e-4
+  
+  # PPO参数
+  clip_ratio: 0.2
+  entropy_coef: 0.01
+  value_loss_coef: 0.5
+  max_grad_norm: 0.5
+  
+  # 训练参数
+  ppo_epochs: 10
+  mini_batch_size: 64
+  buffer_size: 2048
+  gamma: 0.99
+  gae_lambda: 0.95
+  
+  # 其他参数
+  use_gae: true
+  use_value_norm: true
+
+# GAT网络配置
+gat:
+  uav_features: 4
+  target_features: 2
+  hidden_size: 64
+  heads: 4
+  dropout: 0.1
+
+# 奖励系统配置
+rewards:
+  connectivity_weight: 2.0
+  coverage_weight: 15.0
+  topology_weight: 5.0
+  boundary_weight: 1.0
+  critical_connection_weight: 0.5
+  unique_coverage_weight: 15.0
+  priority_coverage_weight: 25.0
+
+# 拓扑实验配置
+topology:
+  normal_probability: 0.60
+  loss_probability: 0.25
+  addition_probability: 0.15
+  priority_targets_ratio: 0.5
+
+# 速度限制配置
+speed_limits:
+  max_base_speed: 1.0
+  connectivity_speed_factor: 0.5
+  min_speed_limit: 0.2
+  max_acceleration: 0.4
+  damping_factor: 0.95
+
+# 评估配置
+evaluation:
+  num_episodes: 100
+  max_episode_steps: 200
+  save_trajectories: true
+  save_plots: true
+  output_dir: "./results"
+  compute_detailed_metrics: true
+  save_raw_data: true
+
+# 设备配置
+device:
+  prefer_gpu: true
+  
+# 实验预设配置
+presets:
+  # 混合控制默认配置
+  hybrid_default:
+    training:
+      mode: "hybrid"
+      residual_scale: 0.3
+      mpc_weight: 0.7
+    
+  # 纯MPC配置
+  pure_mpc:
+    training:
+      mode: "mpc"
+      total_episodes: 1000
+    
+  # 纯RL配置  
+  pure_rl:
+    training:
+      mode: "rl"
+      total_episodes: 8000
+    
+  # 演示收集配置
+  demonstration:
+    training:
+      mode: "mpc"
+      collect_demonstrations: true
+      demonstration_episodes: 1000
+    
+  # 小规模测试配置
+  debug:
+    environment:
+      num_agents: 3
+      num_targets: 5
+      max_steps: 50
+    training:
+      total_episodes: 100
+      eval_interval: 20
+      save_interval: 50
+    mappo:
+      buffer_size: 512
+      mini_batch_size: 32
+    
+  # 大规模实验配置
+  large_scale:
+    environment:
+      num_agents: 12
+      num_targets: 20
+      max_steps: 300
+    training:
+      total_episodes: 20000
+      eval_interval: 200
+    mpc:
+      num_samples: 200
+      num_iterations: 5
+    mappo:
+      buffer_size: 4096
+      hidden_size: 512
