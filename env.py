@@ -46,7 +46,7 @@ class UAVTopologyEnv(gym.Env):
                  min_active_agents=3,
                  max_active_agents=None,
                  world_size=1.0,
-                 max_speed=3.0,
+                 max_speed=6.0,
                  communication_range=1.0,
                  coverage_radius=0.5,
                  dt=0.1):
@@ -100,7 +100,7 @@ class UAVTopologyEnv(gym.Env):
         }
 
         # 速度限制参数
-        self.max_base_speed = 1.0
+        self.max_base_speed = self.max_speed
         self.connectivity_speed_factor = 0.5
         self.min_speed_limit = 0.2
 
@@ -126,7 +126,7 @@ class UAVTopologyEnv(gym.Env):
         self.prev_actions = np.zeros((self.num_agents, 2), dtype=np.float32)
 
         # 加速度控制参数
-        self.max_acceleration = 0.4
+        self.max_acceleration = 1.0
         self.damping_factor = 0.95
 
         # 覆盖奖励参数
@@ -511,11 +511,11 @@ class UAVTopologyEnv(gym.Env):
             if len(critical_neighbors) == 0:
                 speed_limits[i] = self.max_base_speed
             elif len(critical_neighbors) == 1:
-                speed_limits[i] = self.max_base_speed * 0.8
+                speed_limits[i] = self.max_base_speed * 0.95
             elif len(critical_neighbors) == 2:
-                speed_limits[i] = self.max_base_speed * 0.7
+                speed_limits[i] = self.max_base_speed * 0.90
             else:
-                speed_limits[i] = self.max_base_speed * 0.5
+                speed_limits[i] = self.max_base_speed * 0.85
 
         return speed_limits
 
