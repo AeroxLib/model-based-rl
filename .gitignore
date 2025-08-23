@@ -1,9 +1,10 @@
 logs/
 
-
+.idea/
 *框架ppt*
 *model-based RL*
 
+# 忽略 Python 缓存文件
 __pycache__/
 *.py[cod]
 *$py.class
