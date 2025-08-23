@@ -16,9 +16,9 @@ class MPCConfig:
     """MPC控制器配置"""
     horizon: int = 5
     dt: float = 0.1
-    max_velocity: float = 3.0
-    max_acceleration: float = 1.0
-    damping_factor: float = 0.95
+    max_velocity: float = 6.0
+    max_acceleration: float = 2.0
+    damping_factor: float = 0.98
 
     coverage_weight: float = 1.0
     connectivity_weight: float = 0.5
@@ -291,6 +291,55 @@ class MPCController:
             current_pos, current_vel = next_pos, next_vel
 
         return float(total_cost)
+
+    
+    def compute_step_cost(self,
+                        positions: np.ndarray,
+                        velocities: np.ndarray,
+                        targets: np.ndarray,
+                        active_agents,
+                        comm_range: float,
+                        cov_radius):
+        """
+        公开接口：根据(通常是“一步预测后的”) positions/velocities 计算单步代价。
+        代价逻辑与 _evaluate_action_sequence_fast 内的单步完全一致（覆盖/连通/碰撞/编队 + 自适应权重）。
+        """
+        # 1) 活跃子集与目标
+        idx = np.array(list(active_agents), dtype=int)
+        if idx.size == 0:
+            return 0.0
+        P = positions[idx].astype(np.float32, copy=False)
+        T = np.asarray(targets, dtype=np.float32)
+
+        # 2) 覆盖半径对齐活跃索引（标量或逐机数组都兼容）
+        if isinstance(cov_radius, (list, tuple, np.ndarray)):
+            rr = np.asarray(cov_radius, dtype=np.float32).reshape(-1)
+            if rr.size >= positions.shape[0]:
+                cov_r_active = rr[idx]
+            else:
+                cov_r_active = float(rr[0])
+        else:
+            cov_r_active = float(cov_radius)
+
+        # 3) 距离与邻接缓存
+        d2_aa = self._pairwise_d2(P)                                # (n,n)
+        adj_aa = self._adj_from_d2(d2_aa, float(comm_range))
+        d2_at = ((P[:, None, :] - T[None, :, :])**2).sum(-1) if T.size > 0 else np.zeros((P.shape[0], 0), np.float32)
+
+        # 4) 自适应权重（与 fast 版本同源）
+        w_cov, w_conn, w_col, w_form = self._get_adaptive_weights_cached(
+            positions, P, d2_aa, adj_aa, d2_at, cov_r_active, float(comm_range)
+        )
+
+        # 5) 四项代价
+        conn_cost = self._conn_cost_from_adj(adj_aa)                                 # 0/1
+        col_cost  = self._collision_cost_from_d2(d2_aa, self.config.safety_distance)
+        form_cost = self._formation_cost_from_P(P)
+        cov_cost  = self._coverage_cost_from_d2at(d2_at, cov_r_active)
+
+        step_cost = cov_cost * w_cov + conn_cost * w_conn + col_cost * w_col + form_cost * w_form
+        return float(step_cost)
+
 
     # ---------- 加速度动力学 ----------
     def _predict_next_state(self, positions, velocities, actions, active_agents):
