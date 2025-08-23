@@ -20,7 +20,7 @@ import os
 def _import_gat_model():
     """动态导入GAT模型"""
     current_dir = os.path.dirname(os.path.abspath(__file__))
-    gat_model_path = os.path.join(current_dir, 'gat_model_top_lstm.py')
+    gat_model_path = os.path.join(current_dir, 'gat_lstm.py')
 
     spec = importlib.util.spec_from_file_location("gat_model_top", gat_model_path)
     gat_module = importlib.util.module_from_spec(spec)
