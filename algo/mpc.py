@@ -55,8 +55,12 @@ class MPCController:
     """
     def __init__(self, config: MPCConfig, world_model=None, device=None):
         self.config = config
-        self.world_model = world_model   # 预留：学习世界模型
+        self.world_model = world_model   # 学习世界模型（新增支持）
         self.device = device or torch.device("cpu")
+        
+        # 模型融合参数
+        self.use_learned_model = world_model is not None
+        self.model_blend_ratio = 0.5  # 学习模型 vs 物理模型的融合比例
 
         # 常用别名
         self.horizon = config.horizon
@@ -421,15 +425,55 @@ class MPCController:
         step_cost = cov_cost * w_cov + conn_cost * w_conn + col_cost * w_col + form_cost * w_form
         return float(step_cost)
 
-    # ---------- 加速度动力学 ----------
+    # ---------- 混合动力学预测（物理模型 + 学习模型）----------
     def _predict_next_state(self, positions, velocities, actions, active_agents):
         """
-        Acceleration dynamics:
+        混合状态预测：结合物理模型和学习模型
+        
+        物理模型 (原有):
             a_norm ∈ [-1,1]^2 → a = a_norm * max_acc
             v_{t+1} = (v_t + a*dt) * damping
             x_{t+1} = x_t + v_{t+1} * dt
-        并对 v 做一次软限速到 max_velocity。
+        
+        学习模型: 从数据学习的状态转移
+        
+        最终输出: 两者的加权融合
         """
+        # 1. 物理模型预测（保持原有逻辑）
+        physics_pos, physics_vel = self._predict_physics_model(positions, velocities, actions, active_agents)
+        
+        # 2. 如果有学习模型，进行融合
+        if self.use_learned_model and self.world_model is not None:
+            try:
+                # 准备学习模型的状态格式
+                state = {
+                    'positions': positions,
+                    'velocities': velocities,
+                    'active_agents': active_agents
+                }
+                
+                # 获取动态融合比例（基于模型置信度）
+                blend_ratio = self.world_model.should_use_learned_model(state, actions)
+                
+                # 学习模型预测
+                learned_pos, learned_vel = self.world_model.predict_next_state(state, actions)
+                
+                # 加权融合: (1-α)*物理 + α*学习
+                final_pos = (1 - blend_ratio) * physics_pos + blend_ratio * learned_pos
+                final_vel = (1 - blend_ratio) * physics_vel + blend_ratio * learned_vel
+                
+                return final_pos, final_vel
+                
+            except Exception as e:
+                # 学习模型失败时回退到物理模型
+                print(f"Warning: 学习模型预测失败，回退到物理模型: {e}")
+                return physics_pos, physics_vel
+        else:
+            # 无学习模型时使用纯物理模型
+            return physics_pos, physics_vel
+    
+    def _predict_physics_model(self, positions, velocities, actions, active_agents):
+        """原有的物理动力学模型（重构出来的函数）"""
         dt = float(self.config.dt)
         damp = float(self.config.damping_factor)
         a_max = float(self.config.max_acceleration)
