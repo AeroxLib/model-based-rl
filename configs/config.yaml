@@ -84,6 +84,33 @@ mappo:
   use_gae: true
   use_value_norm: true
 
+# 世界模型配置（新增 - Model-Based RL 核心）
+world_model:
+  # 网络结构
+  state_dim: 4  # pos(2) + vel(2) per agent
+  action_dim: 2
+  hidden_size: 256
+  num_layers: 3
+  
+  # 训练参数
+  lr: 1.0e-3
+  batch_size: 64
+  buffer_size: 10000
+  train_freq: 10  # 每10步训练一次
+  
+  # 集成学习（不确定性估计）
+  use_ensemble: true
+  ensemble_size: 5
+  
+  # 模型融合策略
+  blend_ratio: 0.3  # 0=纯学习模型, 1=纯物理模型
+  adaptive_blending: true  # 自适应融合权重
+  min_data_size: 1000  # 最少数据量才启用学习模型
+  
+  # 训练策略
+  warmup_episodes: 50  # 前50个episode纯收集数据
+  max_model_updates_per_step: 5  # 每步最多更新模型5次
+
 # GAT网络配置
 gat:
   uav_features: 4
