@@ -18,6 +18,7 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from env import UAVTopologyEnv
 from algo.mpc import MPCController, MPCConfig
 from algo.mappo import MAPPO, MAPPOConfig
+from algo.world_model import LearnedWorldModel, WorldModelConfig  # 新增：世界模型
 from configs.utils import load_config, set_seed, get_device, Logger
 
 
@@ -152,6 +153,16 @@ def run_visual_training(mode='hybrid', episodes=10, render_speed=0.1):
     # 2) 环境 / 算法
     env = create_visual_env(config)
 
+    # 3) 世界模型（新增 - Model-Based RL 的核心）
+    world_model = None
+    if mode in ['mpc', 'hybrid']:
+        # 从配置文件读取世界模型参数
+        wm_config_dict = config.get('world_model', {})
+        world_model_config = WorldModelConfig(**wm_config_dict)
+        world_model = LearnedWorldModel(world_model_config, env.num_agents, device)
+        print(f"✅ 学习世界模型创建成功 (集成大小: {world_model_config.ensemble_size})")
+        print(f"   融合策略: 初始比例={world_model_config.blend_ratio:.1f}, 自适应={world_model_config.adaptive_blending}")
+
     # RL（MAPPO）与 MPC
     if mode in ['rl', 'hybrid']:
         mappo_config = MAPPOConfig(**config['mappo'])
@@ -162,8 +173,9 @@ def run_visual_training(mode='hybrid', episodes=10, render_speed=0.1):
 
     if mode in ['mpc', 'hybrid']:
         mpc_config = MPCConfig(**config['mpc'])
-        mpc_controller = MPCController(mpc_config, env.gat_model, device)
-        print("✅ MPC 控制器创建成功")
+        # 关键修改：将学习的世界模型传递给MPC
+        mpc_controller = MPCController(mpc_config, world_model, device)
+        print("✅ MPC 控制器创建成功（集成学习模型）")
     else:
         mpc_controller = None
 
@@ -369,8 +381,36 @@ def run_visual_training(mode='hybrid', episodes=10, render_speed=0.1):
                 # === 环境一步 ===
                 next_obs, rewards, dones, truncated, info = env.step(actions)
                 env.render()
+                
+                # === 🚀 Model-Based RL: 收集世界模型训练数据 ===
+                if world_model is not None:
+                    try:
+                        # 获取下一步的状态
+                        next_state = env.get_state()
+                        
+                        # 收集转移数据 (s, a, s', r)
+                        action_used = None
+                        if mode == 'mpc':
+                            action_used = mpc_actions
+                        elif mode == 'rl':
+                            action_used = rl_actions if 'rl_actions' in locals() else final_vec
+                        else:  # hybrid
+                            action_used = final_vec  # 使用实际执行的融合动作
+                        
+                        reward_scalar = float(sum(rewards[a] for a in env.agents)) / len(env.agents)
+                        world_model.store_transition(state, action_used, next_state, reward_scalar)
+                        
+                        # 定期训练世界模型
+                        if step_cnt % world_model.config.train_freq == 0:
+                            model_loss = world_model.train_model()
+                            if model_loss is not None and step_cnt % 50 == 0:
+                                print(f"[世界模型] step={step_cnt} 训练损失={model_loss:.4f}")
+                                
+                    except Exception as e:
+                        # 不影响主训练流程
+                        pass
+                
                 obs = next_obs
-
                 # 日志累计（按需要改为逐 agent）
                 ep_ret += float(sum(rewards[a] for a in env.agents))
 
