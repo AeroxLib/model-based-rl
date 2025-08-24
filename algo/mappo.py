@@ -247,40 +247,59 @@ class RolloutBuffer:
         self.returns[path_slice] = returns
         
         self.path_start_idx = self.ptr
+
+    # --- 兼容旧接口：直接转调 finish_path ---
+    def compute_gae_and_returns(self, gamma, lam, last_values):
+        """兼容 train.py 里的老调用名；等价于 finish_path。"""
+        return self.finish_path(last_value=last_values, gamma=gamma, gae_lambda=lam)
     
     def get(self):
-        """获取所有数据"""
-        assert self.ptr == self.max_size
-        
-        # 标准化advantages
-        adv_mean = np.mean(self.advantages)
-        adv_std = np.std(self.advantages)
-        self.advantages = (self.advantages - adv_mean) / (adv_std + 1e-8)
-        
+        """
+        导出当前已收集的数据（即便未装满也可用），并在内部归一化 advantages。
+        返回的各字段统一切片到 [0:size)。
+        """
+        size = int(self.ptr)
+        assert size > 0, "RolloutBuffer is empty. Make sure you stored some steps before calling get()."
+
+        # 只对有效片段做标准化，避免未写区域的 0 污染统计
+        adv = self.advantages[:size]
+        adv_mean = float(adv.mean())
+        adv_std  = float(adv.std()) + 1e-8
+        self.advantages[:size] = (adv - adv_mean) / adv_std
+
+        # 便捷切片
+        def S(x):
+            return x[:size]
+
         data = {
-            'observations': self.observations,
-            'actions': self.actions,
-            'rewards': self.rewards,
-            'values': self.values,
-            'log_probs': self.log_probs,
-            'advantages': self.advantages,
-            'returns': self.returns,
-            'dones': self.dones,
-            # 新增
-            'a_mpc': self.a_mpc,
-            'A_mpc': self.A_mpc,
-            'r_model': self.r_model,
-            'obs_model_next': self.obs_model_next,
-            'mask_keep': self.mask_keep,
+            'observations':   S(self.observations),
+            'actions':        S(self.actions),
+            'rewards':        S(self.rewards),
+            'values':         S(self.values),
+            'log_probs':      S(self.log_probs),
+            'advantages':     S(self.advantages),
+            'returns':        S(self.returns),
+            'dones':          S(self.dones),
+
+            # 老师/模型信号（这些数组在 __init__ 里已预分配，不会是 None）
+            'a_mpc':          S(self.a_mpc),
+            'A_mpc':          S(self.A_mpc),
+            'r_model':        S(self.r_model),
+            'obs_model_next': S(self.obs_model_next),
+            'mask_keep':      S(self.mask_keep),
         }
 
-        
-        # 重置指针
+        # 取完就复位，开始下一段轨迹
         self.ptr = 0
         self.path_start_idx = 0
-        
         return data
 
+    def reset(self):
+        """
+        清空指针并（可选）清零缓存；供外部显式复位调用。
+        """
+        self.ptr = 0
+        self.path_start_idx = 0
 
 class MAPPO:
     """Multi-Agent PPO算法"""

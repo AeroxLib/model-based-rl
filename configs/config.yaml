@@ -2,15 +2,15 @@
 
 # 环境配置
 environment:
-  num_agents: 4
-  num_targets: 10
+  num_agents: 5
+  num_targets: 16
   max_steps: 200
   world_size: 1.0
   max_speed: 3.0
-  communication_range: 1.0
-  coverage_radius: 0.5
+  communication_range: 0.8
+  coverage_radius: 0.4
   dt: 0.1
-  experiment_type: "normal"  # "normal", "probabilistic"
+  experiment_type: "probabilistic"  # "normal", "probabilistic"
   min_active_agents: 3
   render_mode: human  # "human", "rgb_array", null
 

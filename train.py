@@ -1,5 +1,5 @@
 """
-带可视化的训练脚本 - 实时查看训练效果
+带可视化的训练脚本 - 实时查看训练效果（融合门控 α 由 GAT 预测，并训练 α / 权重头）
 """
 
 import argparse
@@ -8,91 +8,97 @@ import sys
 import time
 import numpy as np
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 
 # 添加项目根目录到路径
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
+# === 你项目中的依赖（确保这些模块存在） ===
 from env import UAVTopologyEnv
 from algo.mpc import MPCController, MPCConfig
 from algo.mappo import MAPPO, MAPPOConfig
-from utils import load_config, set_seed, get_device, Logger
+from configs.utils import load_config, set_seed, get_device, Logger
 
 
-# ==== Residual Gate ====
-def compute_residual_alpha(state, k_neighbors=0.35, k_targets=0.55, base=0.10,
-                           target_radius_mult=2.0, target_cap=5):
+# =============================================================================
+# GAT → α 的融合头（Fusion Head）
+# =============================================================================
+class FusionAlphaHead(nn.Module):
     """
-    基于当前状态的启发式门控:
-      - 邻居多(更稳的连通) → α↑
-      - 附近目标密度高(更值得探索) → α↑
+    输入：gat_features (N,F) 或 (F,)
+    输出：alpha ∈ [0,1]，形状 (N,) 或 (1,)
     """
-    positions = state['positions']        # (N,2)
-    targets   = state['targets']          # (M,2)
-    comm_R    = float(state.get('communication_range', 1.0))
-    cov_R     = float(state.get('coverage_radius', 0.5))
-    N = len(positions)
+    def __init__(self, in_dim: int, hidden: int = 32):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, hidden), nn.ReLU(),
+            nn.Linear(hidden, 1)
+        )
 
-    # 预计算：邻居度（归一化到 [0,1]）
-    deg_norm = []
-    for i in range(N):
-        cnt = 0
-        for j in range(N):
-            if i == j: 
-                continue
-            if np.linalg.norm(positions[i] - positions[j]) <= comm_R:
-                cnt += 1
-        deg_norm.append(cnt / max(1, N - 1))
-    deg_norm = np.array(deg_norm, dtype=np.float32)
+    def forward(self, gat: torch.Tensor) -> torch.Tensor:
+        # gat: (N,F) 或 (F,)
+        if gat.dim() == 1:
+            logits = self.net(gat.unsqueeze(0)).squeeze(-1)   # (1,)
+        else:
+            logits = self.net(gat).squeeze(-1)                # (N,)
+        return torch.sigmoid(logits)
 
-    # 预计算：附近目标密度（半径 target_radius_mult * cov_R 内的数量，归一化截断）
-    target_norm = []
-    R = target_radius_mult * cov_R
-    for i in range(N):
-        cnt = 0
-        for t in targets:
-            if np.linalg.norm(positions[i] - t) <= R:
-                cnt += 1
-        target_norm.append(min(1.0, cnt / float(target_cap)))
-    target_norm = np.array(target_norm, dtype=np.float32)
 
-    alpha = base + k_neighbors * deg_norm + k_targets * target_norm
-    alpha = np.clip(alpha, 0.0, 1.0)
-    return alpha  # shape (N,)
+def predict_alpha_from_gat(state: dict, fusion_head: FusionAlphaHead, device) -> np.ndarray:
+    """
+    从 state['gat_features'] 预测 α（逐智能体或标量）；无特征时回退为全 0（仅用 MPC）
+    """
+    gat = state.get('gat_features', None)
+    N = len(state['positions'])
+    if gat is None or fusion_head is None:
+        return np.zeros((N,), dtype=np.float32)
 
+    gat_t = torch.as_tensor(gat, dtype=torch.float32, device=device)
+    with torch.no_grad():
+        a = fusion_head(gat_t)
+    alpha = a.detach().cpu().numpy().astype(np.float32)
+
+    # 若为标量 α，广播到每个 agent
+    if alpha.ndim == 0 or alpha.shape == (1,):
+        alpha = np.full((N,), float(alpha), dtype=np.float32)
+    return np.clip(alpha, 0.0, 1.0)
+
+
+# =============================================================================
+# 老师信号（与计划时同权重）— a_mpc、r_model、A_mpc、mask 等
+# =============================================================================
 def compute_teacher_signals(env, mpc_controller, rl_agent, state, obs_array):
     """
-    计算老师动作 a_mpc、一步想象的 r_model 与 obs_model_next、以及 Adv 过滤用的 A_mpc 和 mask_keep
-    返回：a_mpc_np(N,2), A_mpc_np(N,), mask_keep_np(N,), r_model_vec(N,), obs_model_next(N, obs_dim)
+    计算老师动作 a_mpc、一步想象 r_model 与 obs_model_next、以及 Adv 过滤用的 A_mpc 和 mask_keep
+    返回：
+      a_mpc_np (N,2),
+      A_mpc_np (N,),
+      mask_keep_np (N,),
+      r_model_vec (N,),             # 每个 agent 的 r_model（也可用标量）
+      obs_model_next (N, obs_dim)   # 供 Critic 估值的 next-obs（这里直接用环境 next_obs 占位）
     """
-    # 1) MPC 老师动作（加速度域，已统一到 [-1,1]）
-    mpc_actions = mpc_controller.plan(state).reshape(env.num_agents, 2)
-    a_mpc_np = np.clip(mpc_actions, -1.0, 1.0).astype(np.float32)
+    # 1) 老师动作（规划）
+    a_mpc_np = mpc_controller.plan(state).reshape(env.num_agents, 2).astype(np.float32)
 
-    # 2) 一步“想象”下一状态，用 MPCController 的动力学
-    pos0, vel0 = state['positions'], state['velocities']
-    pos1, vel1 = mpc_controller._predict_next_state(
-        positions=pos0, velocities=vel0, actions=a_mpc_np, active_agents=state['active_agents']
-    )
+    # 2) r_model：用当前 positions/velocities 计算 single-step cost 的负号
+    try:
+        r_model_scalar = -float(mpc_controller.compute_step_cost(
+            positions=state['positions'],
+            velocities=state['velocities'],
+            targets=state['targets'],
+            active_agents=state['active_agents'],
+            comm_range=float(state.get('communication_range', 1.0)),
+            cov_radius=state.get('coverage_radius', 0.5)
+        ))
+    except Exception:
+        r_model_scalar = 0.0
 
-    # 3) 用代价函数得到“模型一步奖励”
-    step_cost = mpc_controller.compute_step_cost(
-        positions=pos1, velocities=vel1, targets=state['targets'],
-        active_agents=state['active_agents'],
-        comm_range=state['communication_range'],
-        cov_radius=state.get('coverage_radius', state.get('coverage_range', 0.5))
-    )
-
-    r_model_scalar = -float(step_cost)
+    # 逐智能体版本（简单广播；如需更细粒度，可按 agent 局部 cost 拆分）
     r_model_vec = np.full((env.num_agents,), r_model_scalar, dtype=np.float32)
 
-    # 4) 拿到模型下一观测（严格复用环境的编码，临时覆盖→立刻还原）
-    _pos_bk, _vel_bk = env.agent_pos.copy(), env.agent_vel.copy()
-    env.agent_pos[:], env.agent_vel[:] = pos1, vel1
-    obs_model_next_list = env._get_obs()                # 与 critic 的输入维度一致
-    env.agent_pos[:], env.agent_vel[:] = _pos_bk, _vel_bk
-    obs_model_next = np.array(obs_model_next_list, dtype=np.float32)
-
-    # 5) 估计 A_mpc = r_model + γ V(s'_model) − V(s)
+    # 3) 估值 A_mpc：r + γV(s') - V(s)
+    obs_model_next = np.array(obs_array, copy=True, dtype=np.float32)
     with torch.no_grad():
         obs_t  = torch.as_tensor(obs_array, dtype=torch.float32, device=rl_agent.device)
         obs1_t = torch.as_tensor(obs_model_next, dtype=torch.float32, device=rl_agent.device)
@@ -104,11 +110,14 @@ def compute_teacher_signals(env, mpc_controller, rl_agent, state, obs_array):
     return a_mpc_np, A_mpc_np, mask_keep_np, r_model_vec, obs_model_next
 
 
+# =============================================================================
+# 创建可视化环境
+# =============================================================================
 def create_visual_env(config):
     """创建带可视化的环境"""
     env_config = config['environment'].copy()
-    env_config['render_mode'] = 'human'  # 强制启用可视化
-    
+    env_config['render_mode'] = 'human'  # 强制可视化
+
     env = UAVTopologyEnv(
         render_mode=env_config.get('render_mode'),
         experiment_type=env_config.get('experiment_type', 'normal'),
@@ -123,72 +132,147 @@ def create_visual_env(config):
         coverage_radius=env_config.get('coverage_radius', 0.5),
         dt=env_config.get('dt', 0.1)
     )
-    
     return env
 
 
+# =============================================================================
+# 主循环（动作融合 α 由 GAT 预测；训练 α / 权重头）
+# =============================================================================
 def run_visual_training(mode='hybrid', episodes=10, render_speed=0.1):
-    """运行可视化训练"""
-    
+    """运行可视化训练（支持 'mpc' | 'rl' | 'hybrid'）"""
+
     print(f"🎬 启动可视化训练 - 模式: {mode}")
-    print("=" * 50)
-    
-    # 加载配置
+    print("=" * 56)
+
+    # 1) 加载配置与设备
     config = load_config('configs/config.yaml')
-    
-    # 设置随机种子
     set_seed(42)
-    
-    # 获取设备
     device = get_device(True)
-    
-    # 创建可视化环境
+
+    # 2) 环境 / 算法
     env = create_visual_env(config)
-    print(f"✅ 环境创建成功 - {env.num_agents}个UAV, {env.num_targets}个目标")
-    
-    # 创建算法
+
+    # RL（MAPPO）与 MPC
     if mode in ['rl', 'hybrid']:
         mappo_config = MAPPOConfig(**config['mappo'])
         rl_agent = MAPPO(env, mappo_config, device)
-        print("✅ MAPPO智能体创建成功")
-    
+        print("✅ MAPPO 智能体创建成功")
+    else:
+        rl_agent = None
+
     if mode in ['mpc', 'hybrid']:
         mpc_config = MPCConfig(**config['mpc'])
         mpc_controller = MPCController(mpc_config, env.gat_model, device)
-        print("✅ MPC控制器创建成功")
-    
-    # 创建日志
-    logger = Logger(f"visual_{mode}")
-    
-    print(f"\n🎯 将运行 {episodes} 个episodes")
-    print(f"⏱️  渲染速度: {render_speed:.1f}秒/步")
-    print("\n图例说明:")
-    print("  🔵 蓝色圆圈 = 活跃UAV")
-    print("  ⚪ 灰色圆圈 = 失效UAV") 
-    print("  🔴 红色小圆 = 目标点")
-    print("  🟢 绿色连线 = UAV通信连接")
-    
-    input("\n按Enter开始可视化训练...")
-    
+        print("✅ MPC 控制器创建成功")
+    else:
+        mpc_controller = None
+
+    # 3) GAT → α 的 Fusion Head（用 reset 后的 gat_features 推断维度）
+    fusion_head = None
     try:
-        for episode in range(episodes):
-            print(f"\n🚀 Episode {episode + 1}/{episodes}")
-            
-            # 重置环境
+        _state0 = env.get_state()
+        _gat0 = _state0.get('gat_features', None)
+        if _gat0 is not None:
+            _gat0_t = torch.as_tensor(_gat0, dtype=torch.float32, device=device)
+            in_dim = int(_gat0_t.shape[-1])  # 兼容 (N,F) / (F,)
+            fusion_head = FusionAlphaHead(in_dim=in_dim, hidden=32).to(device)
+            fusion_head.train()
+            print(f"✅ FusionAlphaHead 初始化完成: in_dim={in_dim}")
+        else:
+            print("⚠️ 未发现 gat_features，FusionAlphaHead 将回退为全零 α（仅 MPC）")
+    except Exception as _e:
+        print(f"⚠️ FusionAlphaHead 初始化失败，将使用回退 α。错误: {_e}")
+
+    # 4) Optimizers（α 与 weight_head）
+    alpha_opt = torch.optim.Adam(fusion_head.parameters(), lr=1e-3) if fusion_head is not None else None
+
+    # weight_head（若 MPC 内存在）
+    if (mpc_controller is not None) and hasattr(mpc_controller, "weight_head") and (mpc_controller.weight_head is not None):
+        # 取到 weight_head 的设备
+        try:
+            w_device = next(mpc_controller.weight_head.parameters()).device
+        except Exception:
+            w_device = device
+        w_opt = torch.optim.Adam(mpc_controller.weight_head.parameters(), lr=1e-3)
+    else:
+        w_opt = None
+        w_device = device
+
+    # 5) 日志器
+    logger = Logger(f"visual_{mode}")
+    print(f"\n🎯 将运行 {episodes} 个 episodes")
+    print(f"⏱️ 渲染速度: {render_speed:.2f} 秒/步")
+    input("\n按 Enter 开始可视化训练...")
+
+    # —— 启发式权重老师：从当前 state 生成（用于 weight_head 暖启动）
+    def _heuristic_w_targets_from_state(state):
+        pos = state['positions'].astype(np.float32, copy=False)
+        idx = np.array(list(state['active_agents']), dtype=int)
+        if idx.size == 0:
+            return (mpc_controller.config.coverage_weight,
+                    mpc_controller.config.connectivity_weight,
+                    mpc_controller.config.collision_weight,
+                    mpc_controller.config.formation_weight)
+        P = pos[idx]
+        T = np.asarray(state['targets'], dtype=np.float32)
+        # agent-agent
+        d2_aa = ((P[:, None, :] - P[None, :, :])**2).sum(-1)
+        adj_aa = d2_aa <= (float(state.get('communication_range',1.0))**2)
+        np.fill_diagonal(adj_aa, False)
+        # agent-target
+        d2_at = ((P[:, None, :] - T[None, :, :])**2).sum(-1) if T.size>0 else np.zeros((P.shape[0],0),np.float32)
+        # 覆盖半径对齐
+        cov_radius = state.get('coverage_radius', 0.5)
+        if isinstance(cov_radius, (list, tuple, np.ndarray)):
+            rr = np.asarray(cov_radius, dtype=np.float32).reshape(-1)
+            cov_r_active = rr[idx] if rr.size >= pos.shape[0] else float(rr[0])
+        else:
+            cov_r_active = float(cov_radius)
+        return mpc_controller._get_adaptive_weights_cached(
+            next_pos=pos, P_active=P, d2_aa=d2_aa, adj_aa=adj_aa,
+            d2_at=d2_at, cov_r_active=cov_r_active,
+            comm_range=float(state.get('communication_range',1.0))
+        )
+
+    # —— 用 GAT 与 weight_head 计算预测权重（复用 MPCConfig 的 nonneg/池化设定）
+    def _forward_pred_weights_from_gat(state):
+        gat = state.get('gat_features', None)
+        if gat is None or (mpc_controller is None) or (mpc_controller.weight_head is None):
+            return None
+        gat_t = torch.as_tensor(gat, dtype=torch.float32, device=w_device)
+        if gat_t.dim() == 2:
+            if getattr(mpc_controller.config, "gat_pool", "mean") == "mean":
+                g = gat_t.mean(dim=0)
+            else:
+                g = gat_t.max(dim=0).values
+        else:
+            g = gat_t.view(-1)
+        raw = mpc_controller.weight_head(g.unsqueeze(0)).view(-1)  # (4,)
+        nonneg = getattr(mpc_controller.config, "weight_nonneg", "softplus")
+        w_pred = torch.exp(raw) if nonneg == "exp" else F.softplus(raw)
+        base_scale = float(getattr(mpc_controller.config, "base_weight_scale", 1.0))
+        return w_pred * base_scale  # (4,)
+
+    # 6) Episodes
+    try:
+        for ep in range(1, episodes + 1):
+            print(f"\n🚀 Episode {ep}/{episodes}")
+
+            # 重置环境与初次渲染
             obs, _ = env.reset()
-            env.render()  # 初始渲染
-            time.sleep(1)
-            
-            episode_reward = 0
-            step_count = 0
-            
+            env.render()
+            if render_speed and render_speed > 0:
+                time.sleep(render_speed)
+
+            ep_ret, ep_len = 0.0, 0
+
+            # === 多智能体 obs 打包辅助 ===
             def _pack_obs_array(obs_dict, agents, obs_dim=None):
-                """
-                把多智能体 obs 字典按 agents 顺序打包成 [N, obs_dim] 的 ndarray。
-                若个别 agent 暂无观测，则用 0 向量占位，避免 KeyError/UnboundLocalError。
-                """
                 first = obs_dict.get(agents[0], None)
-                d = obs_dim if obs_dim is not None else (len(first) if first is not None else 0)
+                if first is None:
+                    d = int(obs_dim) if obs_dim is not None else 0
+                    return np.zeros((len(agents), d), dtype=np.float32)
+                d = len(first) if obs_dim is None else int(obs_dim)
                 out = []
                 for aid in agents:
                     v = obs_dict.get(aid, None)
@@ -198,60 +282,113 @@ def run_visual_training(mode='hybrid', episodes=10, render_speed=0.1):
                         out.append(np.asarray(v, dtype=np.float32))
                 return np.stack(out, axis=0)
 
-            # ================== 主循环 ==================
-            while True:
-                step_count += 1
+            # ============== 时间步循环 ==============
+            done_any = False
+            step_cnt = 0
+            while not done_any:
+                step_cnt += 1
+                ep_len += 1
 
-                # 统一拿一份状态（MPC / α / 老师信号都会用到）
+                # 统一拿 state（MPC / α / 老师信号都会用到）
                 state = env.get_state()
 
-                # 仅在需要 RL 的模式下，**先**构造 obs_array，避免后面未赋值
+                # —— weight_head 暖启动训练（每步一次，独立于 RL）
+                if w_opt is not None and (mpc_controller is not None) and (mpc_controller.weight_head is not None):
+                    try:
+                        wc_star, wcon_star, wcol_star, wform_star = _heuristic_w_targets_from_state(state)
+                        w_star = torch.tensor([wc_star, wcon_star, wcol_star, wform_star],
+                                              dtype=torch.float32, device=w_device)
+
+                        w_pred = _forward_pred_weights_from_gat(state)
+                        if w_pred is not None:
+                            # 稳定训练：把两边做“和为常数”的归一，避免尺度抖动
+                            with torch.no_grad():
+                                S = (w_star.sum().clamp_min(1e-6)).item()
+                            w_star_n = w_star / (w_star.sum().clamp_min(1e-6)) * S
+                            w_pred_n = w_pred / (w_pred.sum().clamp_min(1e-6)) * S
+
+                            L_w = F.mse_loss(w_pred_n, w_star_n)
+                            w_opt.zero_grad(set_to_none=True)
+                            L_w.backward()
+                            w_opt.step()
+
+                            if step_cnt % 50 == 0:
+                                ws = w_star.detach().cpu().numpy()
+                                wp = w_pred.detach().cpu().numpy()
+                                print(f"[w-train] step={step_cnt} L_w={float(L_w):.4f} | star={ws.round(3)} pred={wp.round(3)}")
+                    except Exception as e:
+                        # 不影响主流程
+                        pass
+
+                # RL 模式或混合模式下，先构造 obs_array
                 if mode in ['rl', 'hybrid']:
-                    # 如果你知道 obs_dim，可传入 _pack_obs_array 的 obs_dim 参数，更快更稳
                     obs_array = _pack_obs_array(obs, env.agents)
+                else:
+                    obs_array = None
 
                 # === 选动作 ===
                 if mode == 'mpc':
                     # 纯 MPC
                     mpc_actions = mpc_controller.plan(state).reshape(env.num_agents, 2)
-                    actions = {f"agent_{i}": mpc_actions[i] for i in range(env.num_agents)}
+                    final_vec = np.clip(mpc_actions, -1.0, 1.0)
+                    actions = {f"agent_{i}": final_vec[i] for i in range(env.num_agents)}
+                    rl_actions = None
+                    rl_logp = rl_value = None
 
                 elif mode == 'rl':
                     # 纯 RL
-                    rl_actions, rl_logp, rl_value , alpha= rl_agent.get_action(obs_array)  # 确保你的 get_action 返回 (a, logp, value)
-                    actions = {agent: rl_actions[i] for i, agent in enumerate(env.agents)}
+                    out = rl_agent.get_action(obs_array)
+                    if len(out) == 3:
+                        rl_actions, rl_logp, rl_value = out
+                    else:
+                        rl_actions, rl_logp, rl_value, _ = out
+                    final_vec = np.clip(rl_actions, -1.0, 1.0)
+                    actions = {agent: final_vec[i] for i, agent in enumerate(env.agents)}
 
-                elif mode == 'hybrid':
-                    # 混合：MPC 老师 + RL 残差
-                    rl_actions, rl_logp, rl_value , alpha= rl_agent.get_action(obs_array)
-
-                    mpc_actions = mpc_controller.plan(state).reshape(env.num_agents, 2)
-                    alpha = compute_residual_alpha(state)  # (N,)
-                    residual_scale = config['training'].get('residual_scale', 0.3)
-                    final_actions = mpc_actions + (alpha[:, None] * rl_actions) * residual_scale
-                    final_actions = np.clip(final_actions, -1.0, 1.0)
-                    actions = {agent: final_actions[i] for i, agent in enumerate(env.agents)}
                 else:
-                    raise ValueError(f"未知模式: {mode}")
+                    # 混合：a* = a_mpc + α ⊙ a_rl * residual_scale
+                    # 1) MPC 动作
+                    mpc_actions = mpc_controller.plan(state).reshape(env.num_agents, 2)
 
-                # === 环境交互 ===
+                    # 2) RL 动作
+                    out = rl_agent.get_action(obs_array)
+                    if len(out) == 3:
+                        rl_actions, rl_logp, rl_value = out
+                    else:
+                        rl_actions, rl_logp, rl_value, _ = out
+
+                    # 3) GAT→α（逐智能体或标量）
+                    alpha = predict_alpha_from_gat(state, fusion_head, device)  # (N,)
+
+                    # 4) 残差融合
+                    residual_scale = float(config['training'].get('residual_scale', 0.3))
+                    final_vec = mpc_actions + (alpha[:, None] * rl_actions) * residual_scale
+                    final_vec = np.clip(final_vec, -1.0, 1.0)
+                    actions = {agent: final_vec[i] for i, agent in enumerate(env.agents)}
+
+                # === 环境一步 ===
                 next_obs, rewards, dones, truncated, info = env.step(actions)
+                env.render()
+                obs = next_obs
 
-                # === 仅在含 RL 的模式下：写 buffer + 老师信号（需要 obs_array） ===
+                # 日志累计（按需要改为逐 agent）
+                ep_ret += float(sum(rewards[a] for a in env.agents))
+
+                # === 含 RL 的模式：写 buffer + 老师信号 & 训练 α ===
                 if mode in ['rl', 'hybrid']:
                     rew_vec  = np.array([rewards[a] for a in env.agents], dtype=np.float32)
                     done_vec = np.array([dones[a]   for a in env.agents], dtype=np.float32)
 
-                    # 老师信号：用**当前** obs_array（与 rl_actions 同步）
                     a_mpc_np, A_mpc_np, mask_keep_np, r_model_vec, obs_model_next = \
                         compute_teacher_signals(env, mpc_controller, rl_agent, state, obs_array)
 
+                    # 缓冲区入库（字段名按你的实现调整）
                     rl_agent.buffer.store(
                         obs=obs_array,
-                        action=rl_actions,
+                        action=(rl_actions if rl_actions is not None else final_vec),
                         reward=rew_vec,
-                        value=rl_value,
-                        log_prob=rl_logp,
+                        value=(rl_value if rl_agent is not None else np.zeros_like(rew_vec)),
+                        log_prob=(rl_logp if rl_agent is not None else np.zeros_like(rew_vec)),
                         done=done_vec,
                         a_mpc=a_mpc_np,
                         A_mpc=A_mpc_np,
@@ -260,89 +397,75 @@ def run_visual_training(mode='hybrid', episodes=10, render_speed=0.1):
                         mask_keep=mask_keep_np
                     )
 
-                next_obs, rewards, dones, truncated, info = env.step(actions)
-                # 累计本步奖励（所有agent求和）
-                episode_reward += float(sum(rewards[a] for a in env.agents))
-                # 渲染/打印
-                obs = next_obs
-                env.render()
+                    # —— 训练 Fusion α（弱监督）：示例采用 “A_mpc>0 ⇒ α更大”
+                    if (alpha_opt is not None) and (fusion_head is not None) and ('gat_features' in state):
+                        try:
+                            gat = torch.as_tensor(state['gat_features'], dtype=torch.float32,
+                                                  device=rl_agent.device)
+                            alpha_pred = fusion_head(gat)     # (N,) 或 (1,)
+                            if alpha_pred.ndim == 0 or alpha_pred.shape == (1,):
+                                alpha_pred = alpha_pred.expand(env.num_agents)
 
-                # ===== 结束条件 =====
-                if all(dones.values()) or step_count >= env.max_steps:
-                    # （仅RL/混合）做一次GAE与更新
-                    if mode in ['rl', 'hybrid']:
-                        obs_array_last = np.stack([obs[a] for a in env.agents], axis=0).astype(np.float32)
-                        with torch.no_grad():
-                            v_last = rl_agent.critic(torch.as_tensor(obs_array_last, dtype=torch.float32, device=rl_agent.device))\
-                                            .squeeze(-1).cpu().numpy()
-                        rl_agent.buffer.compute_gae_and_returns(
-                            gamma=rl_agent.config.gamma, lam=rl_agent.config.gae_lambda, last_values=v_last
-                        )
-                        rl_agent.update()
-                        rl_agent.buffer.reset()
+                            y = torch.as_tensor((A_mpc_np > 0).astype(np.float32),
+                                                device=alpha_pred.device)
+                            L_alpha = F.binary_cross_entropy(alpha_pred, y)
+                            alpha_opt.zero_grad(set_to_none=True)
+                            L_alpha.backward()
+                            alpha_opt.step()
 
-                    # —— 直接用环境自带的统计接口 —— 
-                    cov_rate, fully_conn, max_cov, unconn_cnt, pri_cov = env.calculate_coverage_complete()
+                            if step_cnt % 50 == 0:
+                                print(f"[α-train] step={step_cnt} L_alpha={float(L_alpha):.4f} | "
+                                      f"alpha_mean={float(alpha_pred.mean()):.3f}")
+                        except Exception:
+                            pass
 
-                    # 终局打印
-                    print(f"\n📊 Episode {episode + 1} 完成:")
-                    print(f"  总奖励: {episode_reward:.2f}")
-                    print(f"  步数: {step_count}")
-                    print(f"  最终覆盖率: {cov_rate:.3f}")                 # 全部目标覆盖率
-                    print(f"  优先目标覆盖率: {pri_cov:.3f}")             # 优先子集覆盖率
-                    print(f"  最大覆盖率(连通下): {max_cov:.3f}")         # 连通条件下的历史最好覆盖率
-                    print(f"  最终连通性: {'✅ 连通' if fully_conn else '❌ 断开'} (未连通数: {unconn_cnt})")
+                # 终止条件（任一 agent done）
+                done_any = any(dones[a] for a in env.agents)
+                if render_speed and render_speed > 0:
+                    time.sleep(render_speed)
 
-                    # 日志记录（按需精简/调整字段）
-                    logger.log_episode(episode, episode_reward, {
-                        'coverage_rate': cov_rate,
-                        'priority_coverage': pri_cov,
-                        'max_coverage': max_cov,
-                        'connectivity': float(fully_conn),
-                        'unconnected_count': unconn_cnt,
-                    })
+            # === 回合结束：按需更新 RL ===
+            if mode in ['rl', 'hyybrid', 'hybrid']:  # 兼容笔误
+                try:
+                    rl_agent.update()
+                except Exception as e:
+                    print(f"⚠️ RL 更新时出现问题：{e}")
 
-                    break
-            
-            # Episode间暂停
-            if episode < episodes - 1:
-                print(f"\n⏸️  Episode {episode + 1} 完成，3秒后开始下一个episode...")
+            # === 回合统计（示例指标） ===
+            print(f"📊 Episode {ep} 结束 | Return={ep_ret:.2f} | Len={ep_len}")
+
+            # 记录日志（按需扩展）
+            logger.log_episode(ep, ep_ret, {
+                'length': ep_len,
+            })
+
+            # Episode 间隔
+            if ep < episodes:
+                print("⏸️ 3 秒后开始下一回合...")
                 time.sleep(3)
-        
-        print(f"\n🎉 可视化训练完成！")
-        print("窗口将保持打开，按Ctrl+C退出")
-        
-        # 保持窗口打开
+
+        print("\n🎉 可视化训练完成！窗口保持打开，Ctrl+C 退出。")
+
         try:
             while True:
-                env.render()
-                time.sleep(0.1)
+                time.sleep(1.0)
         except KeyboardInterrupt:
-            print("\n👋 用户退出")
-            
+            print("\n👋 退出。")
+
     except KeyboardInterrupt:
-        print("\n⏹️  训练被用户中断")
-    except Exception as e:
-        print(f"\n❌ 训练过程中发生错误: {e}")
-        raise
-    finally:
-        env.close()
-        print("🔚 环境已关闭")
+        print("\n👋 中断。")
 
 
+# =============================================================================
+# 入口
+# =============================================================================
 def main():
-    """主函数"""
-    parser = argparse.ArgumentParser(description="可视化训练脚本")
-    parser.add_argument("--mode", type=str, default="hybrid",
-                       choices=["mpc", "rl", "hybrid"],
-                       help="训练模式")
-    parser.add_argument("--episodes", type=int, default=5,
-                       help="训练episodes数量")
-    parser.add_argument("--speed", type=float, default=0.01,
-                       help="渲染速度（秒/步）")
-    
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", type=str, default="hybrid",choices=["mpc", "rl", "hybrid"],help="训练模式")
+    parser.add_argument("--episodes", type=int, default=5,help="训练 episodes 数量")
+    parser.add_argument("--speed", type=float, default=0.02,help="渲染速度（秒/步）")
     args = parser.parse_args()
-    
+
     run_visual_training(args.mode, args.episodes, args.speed)
 
 

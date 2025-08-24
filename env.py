@@ -147,6 +147,9 @@ class UAVTopologyEnv(gym.Env):
         self.metadata = {"render_fps": 60}
         self.font = None
 
+        #条件设置
+        self._success_streak =  0
+
     def _setup_spaces(self):
         """设置观察和动作空间"""
         # 观察维度计算
@@ -259,16 +262,23 @@ class UAVTopologyEnv(gym.Env):
         # 计算奖励 - 这里返回简单奖励，具体奖励计算由外部模块处理
         rewards = self._compute_basic_rewards()
 
+        # 环境信息
+        cov_rate, fully_conn, max_cov, unconn_cnt, pri_cov = self.calculate_coverage_complete()
+
+        # done条件
+        success_now  = (cov_rate >= 1.0) and fully_conn
+        self._success_streak = self._success_streak +1 if success_now else 0
+        done_success = self._success_streak >= 5
         # 检查结束条件
-        dones = {agent: self.curr_step >= self.max_steps for agent in self.agents}
+        dones = {agent: (self.curr_step >= self.max_steps) or done_success for agent in self.agents}
+
         truncated = dones.copy()
 
         # 获取观察
         obs_list = self._get_obs()
         observations = {f"agent_{i}": obs_list[i] for i in range(self.num_agents)}
 
-        # 环境信息
-        cov_rate, fully_conn, max_cov, unconn_cnt, pri_cov = self.calculate_coverage_complete()
+
         info = {
             'speed_violations': speed_violations,
             'coverage_rate': cov_rate,

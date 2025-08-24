@@ -11,7 +11,7 @@ import copy
 
 from algo.mpc import MPCController, MPCConfig
 from algo.mappo import MAPPO, MAPPOConfig
-from utils import Logger, Timer, save_checkpoint, load_checkpoint
+from configs.utils import Logger, Timer, save_checkpoint, load_checkpoint
 
 
 @dataclass

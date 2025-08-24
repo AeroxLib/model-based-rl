@@ -3,12 +3,16 @@ MPC算法模块 - CEM规划器 + 代价函数（加速版）
 - 动力学：动作=加速度（归一化到[-1,1]）
 - CEM：argpartition精英、预分配、float32、热启动、早停
 - 成本评估：每步一次性缓存 agent-agent / agent-target 距离并复用
+- 权重自适应：优先使用 GAT 全局特征经权重头预测的非负权重；缺失时回退启发式
 """
+
+from dataclasses import dataclass
+from typing import Dict
 
 import numpy as np
 import torch
-from typing import Dict
-from dataclasses import dataclass
+import torch.nn as nn
+import torch.nn.functional as F
 
 
 @dataclass
@@ -32,11 +36,17 @@ class MPCConfig:
     elite_ratio: float = 0.2
     num_iterations: int = 3
 
-    # 自适应权重
+    # 启发式自适应权重（回退用）
     use_adaptive_weights: bool = True
     w_cov_max_scale: float = 3.0      # 覆盖最强增益倍数
     w_conn_boost: float = 3.0         # 断连时乘的因子
     w_col_max_scale: float = 5.0      # 碰撞最强增益倍数
+
+    # GAT 权重头（默认开启）
+    use_gat_weights: bool = True
+    gat_pool: str = 'mean'            # 'mean' or 'max'
+    weight_nonneg: str = 'softplus'   # 'softplus' or 'exp'
+    base_weight_scale: float = 1.0    # 整体缩放，保持量纲（可微调）
 
 
 class MPCController:
@@ -57,6 +67,10 @@ class MPCController:
 
         # 上一轮的均值（热启动）
         self._prev_mean = None
+
+        # --- GAT 权重头以及缓存的最近一组权重（供单步代价与序列评估复用） ---
+        self.weight_head: nn.Module | None = None
+        self._last_weights = None  # (w_cov, w_conn, w_col, w_form)
 
     # ---------- 工具：距离/连通/成本快函数 ----------
     def _pairwise_d2(self, P: np.ndarray) -> np.ndarray:
@@ -126,7 +140,7 @@ class MPCController:
             covered = (d2_at <= (r[:, None] ** 2)).any(axis=0)
         return float(1.0 - covered.mean())
 
-    # ---------- 自适应权重（用缓存的距离矩阵） ----------
+    # ---------- 启发式自适应权重（回退路径，使用缓存矩阵） ----------
     def _get_adaptive_weights_cached(
         self,
         next_pos: np.ndarray,
@@ -170,6 +184,65 @@ class MPCController:
 
         return wc, wcon, wcol, wform
 
+    # ---------- GAT 权重获取：从 state['gat_features'] 计算四权重 ----------
+    def _update_weights_from_gat(self, state: Dict):
+        """从 state['gat_features'] 读取全局特征 → 权重头 → 非负四权重，写入 self._last_weights"""
+        self._last_weights = None  # 默认清空，避免陈旧权重误用
+
+        if not getattr(self.config, "use_gat_weights", False):
+            return
+
+        gat = state.get("gat_features", None)
+        if gat is None:
+            return
+
+        # to torch tensor
+        if isinstance(gat, np.ndarray):
+            gat_t = torch.from_numpy(gat).float()
+        else:
+            try:
+                gat_t = torch.as_tensor(gat, dtype=torch.float32)
+            except Exception:
+                return
+
+        # 形状：(N,F) 或 (F,)；做全局池化
+        if gat_t.ndim == 2:
+            if getattr(self.config, "gat_pool", "mean") == "max":
+                g = gat_t.max(dim=0).values
+            else:
+                g = gat_t.mean(dim=0)
+        else:
+            g = gat_t.view(-1)
+
+        in_dim = int(g.numel())
+        if in_dim == 0:
+            return
+
+        # lazy 初始化权重头
+        if self.weight_head is None:
+            self.weight_head = nn.Sequential(
+                nn.Linear(in_dim, 64), nn.ReLU(),
+                nn.Linear(64, 32),     nn.ReLU(),
+                nn.Linear(32, 4)
+            ).to(self.device)
+
+        g = g.to(self.device).view(1, -1)  # (1,in_dim)
+        pred = self.weight_head(g).view(-1)  # (4,)
+
+        # 非负化
+        if getattr(self.config, "weight_nonneg", "softplus") == "exp":
+            weights = torch.exp(pred)
+        else:
+            weights = F.softplus(pred)
+
+        # 可选整体缩放
+        scale = float(getattr(self.config, "base_weight_scale", 1.0))
+        weights = (weights * scale).detach().cpu().numpy()
+
+        # 记录
+        w_cov, w_conn, w_col, w_form = [float(x) for x in weights]
+        self._last_weights = (w_cov, w_conn, w_col, w_form)
+
     # ---------- CEM 主过程 ----------
     def plan(self, state: Dict) -> np.ndarray:
         """
@@ -181,6 +254,9 @@ class MPCController:
         active_agents = state['active_agents']
         comm_R = float(state.get('communication_range', 1.0))
         cov_R = state.get('coverage_radius', 0.5)
+
+        # --- 每步重估：优先用 GAT 权重（若不可用则 _last_weights=None，后续回退启发式）---
+        self._update_weights_from_gat(state)
 
         N = len(positions)
         action_dim = 2
@@ -274,10 +350,13 @@ class MPCController:
             adj_aa = self._adj_from_d2(d2_aa, comm_range)
             d2_at = ((P[:, None, :] - T[None, :, :])**2).sum(-1) if T.size > 0 else np.zeros((P.shape[0], 0), np.float32)
 
-            # 自适应权重（缓存矩阵）
-            w_cov, w_conn, w_col, w_form = self._get_adaptive_weights_cached(
-                next_pos, P, d2_aa, adj_aa, d2_at, cov_r_active, comm_range
-            )
+            # ---- 取权重：优先使用本轮 plan 缓存的 GAT 权重；否则回退启发式 ----
+            if self._last_weights is not None:
+                w_cov, w_conn, w_col, w_form = self._last_weights
+            else:
+                w_cov, w_conn, w_col, w_form = self._get_adaptive_weights_cached(
+                    next_pos, P, d2_aa, adj_aa, d2_at, cov_r_active, comm_range
+                )
 
             # 成本（全部复用缓存）
             conn_cost = self._conn_cost_from_adj(adj_aa)                                   # 0/1
@@ -292,17 +371,16 @@ class MPCController:
 
         return float(total_cost)
 
-    
     def compute_step_cost(self,
-                        positions: np.ndarray,
-                        velocities: np.ndarray,
-                        targets: np.ndarray,
-                        active_agents,
-                        comm_range: float,
-                        cov_radius):
+                          positions: np.ndarray,
+                          velocities: np.ndarray,
+                          targets: np.ndarray,
+                          active_agents,
+                          comm_range: float,
+                          cov_radius):
         """
         公开接口：根据(通常是“一步预测后的”) positions/velocities 计算单步代价。
-        代价逻辑与 _evaluate_action_sequence_fast 内的单步完全一致（覆盖/连通/碰撞/编队 + 自适应权重）。
+        代价逻辑与 _evaluate_action_sequence_fast 内的单步完全一致（覆盖/连通/碰撞/编队 + 权重）。
         """
         # 1) 活跃子集与目标
         idx = np.array(list(active_agents), dtype=int)
@@ -326,10 +404,13 @@ class MPCController:
         adj_aa = self._adj_from_d2(d2_aa, float(comm_range))
         d2_at = ((P[:, None, :] - T[None, :, :])**2).sum(-1) if T.size > 0 else np.zeros((P.shape[0], 0), np.float32)
 
-        # 4) 自适应权重（与 fast 版本同源）
-        w_cov, w_conn, w_col, w_form = self._get_adaptive_weights_cached(
-            positions, P, d2_aa, adj_aa, d2_at, cov_r_active, float(comm_range)
-        )
+        # 4) 权重获取（与 fast 版本同源）
+        if getattr(self, "_last_weights", None) is not None:
+            w_cov, w_conn, w_col, w_form = self._last_weights
+        else:
+            w_cov, w_conn, w_col, w_form = self._get_adaptive_weights_cached(
+                positions, P, d2_aa, adj_aa, d2_at, cov_r_active, float(comm_range)
+            )
 
         # 5) 四项代价
         conn_cost = self._conn_cost_from_adj(adj_aa)                                 # 0/1
@@ -339,7 +420,6 @@ class MPCController:
 
         step_cost = cov_cost * w_cov + conn_cost * w_conn + col_cost * w_col + form_cost * w_form
         return float(step_cost)
-
 
     # ---------- 加速度动力学 ----------
     def _predict_next_state(self, positions, velocities, actions, active_agents):
@@ -475,6 +555,4 @@ MPCController._compute_collision_cost = _compute_collision_cost
 MPCController._compute_formation_cost = _compute_formation_cost
 
 
-class SimpleMPCController(MPCController):
-    """简化的MPC控制器 - 向后兼容"""
-    pass
+

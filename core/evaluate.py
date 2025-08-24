@@ -14,7 +14,7 @@ from collections import defaultdict
 
 from algo.mpc import MPCController
 from algo.mappo import MAPPO
-from utils import Logger
+from configs.utils import Logger
 
 
 @dataclass
