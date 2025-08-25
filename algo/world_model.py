@@ -34,6 +34,15 @@ class WorldModelConfig:
     # 与物理模型融合
     blend_ratio: float = 0.5  # 0=纯学习模型, 1=纯物理模型
     adaptive_blending: bool = True
+    min_data_size: int = 1000  # 最少数据量才启用学习模型
+    
+    # 训练策略
+    warmup_episodes: int = 50  # 前50个episode纯收集数据
+    max_model_updates_per_step: int = 5  # 每步最多更新模型5次
+    
+    # 性能优化
+    use_fast_mode: bool = False  # 启用快速模式
+    skip_uncertain_predictions: bool = False  # 跳过高不确定性预测
 
 
 class WorldModelDataBuffer:
@@ -98,15 +107,11 @@ class EnsembleWorldModel(nn.Module):
             self.models.append(model)
     
     def _create_single_model(self, input_dim, output_dim, hidden_size):
-        """创建单个前向模型"""
+        """创建单个前向模型（更轻量化）"""
         return nn.Sequential(
             nn.Linear(input_dim, hidden_size),
             nn.ReLU(),
-            nn.Linear(hidden_size, hidden_size),
-            nn.ReLU(),
-            nn.Linear(hidden_size, hidden_size),
-            nn.ReLU(),
-            nn.Linear(hidden_size, output_dim)
+            nn.Linear(hidden_size, output_dim)  # 简化为2层网络
         )
     
     def forward(self, states, actions, global_info, return_uncertainty=False):
@@ -122,15 +127,13 @@ class EnsembleWorldModel(nn.Module):
         global_expanded = global_info.unsqueeze(1).expand(B, N, -1)  # (B, N, global_dim)
         model_input = torch.cat([states, actions, global_expanded], dim=-1)  # (B, N, input_dim)
         
-        # 集成预测
+        # 集成预测 - 向量化计算
         predictions = []
         for model in self.models:
-            # 处理每个agent
-            agent_preds = []
-            for i in range(N):
-                pred = model(model_input[:, i, :])  # (B, output_dim)
-                agent_preds.append(pred)
-            pred_full = torch.stack(agent_preds, dim=1)  # (B, N, output_dim)
+            # 批量处理所有agents：将(B,N,input_dim) reshape为 (B*N, input_dim)
+            batch_input = model_input.view(-1, model_input.size(-1))  # (B*N, input_dim)
+            batch_pred = model(batch_input)  # (B*N, output_dim)
+            pred_full = batch_pred.view(B, N, -1)  # (B, N, output_dim)
             predictions.append(pred_full)
         
         predictions = torch.stack(predictions, dim=0)  # (ensemble_size, B, N, output_dim)
@@ -154,21 +157,20 @@ class EnsembleWorldModel(nn.Module):
             rewards.unsqueeze(-1)
         ], dim=-1)  # (B, N, state_dim + 1)
         
+        # 准备输入（只计算一次）
+        global_expanded = global_info.unsqueeze(1).expand(B, N, -1)
+        model_input = torch.cat([states, actions, global_expanded], dim=-1)
+        
         total_loss = 0
         for model in self.models:
-            # 准备输入
-            global_expanded = global_info.unsqueeze(1).expand(B, N, -1)
-            model_input = torch.cat([states, actions, global_expanded], dim=-1)
+            # 向量化预测所有agents
+            batch_input = model_input.view(-1, model_input.size(-1))  # (B*N, input_dim)
+            batch_pred = model(batch_input)  # (B*N, output_dim)
+            pred_full = batch_pred.view(B, N, -1)  # (B, N, output_dim)
             
-            # 逐agent预测
-            agent_losses = []
-            for i in range(N):
-                pred = model(model_input[:, i, :])
-                target = targets[:, i, :]
-                loss = F.mse_loss(pred, target)
-                agent_losses.append(loss)
-            
-            total_loss += sum(agent_losses) / N
+            # 向量化损失计算
+            loss = F.mse_loss(pred_full, targets)
+            total_loss += loss
         
         return total_loss / self.ensemble_size
 
@@ -222,7 +224,16 @@ class LearnedWorldModel:
     
     def train_model(self):
         """训练世界模型"""
+        # 检查是否有足够数据进行训练
         if self.buffer.size < self.config.batch_size:
+            return None
+        
+        # 在warmup阶段不训练，只收集数据    
+        if self.buffer.size < max(self.config.batch_size * 2, 100):
+            return None
+            
+        # 快速模式：减少训练频率
+        if self.config.use_fast_mode and self.train_step % 2 == 1:
             return None
             
         self.train_step += 1
@@ -258,6 +269,13 @@ class LearnedWorldModel:
         Returns:
             next_positions, next_velocities (兼容原MPC接口)
         """
+        # 快速模式：数据不足时直接使用物理模型
+        if self.config.use_fast_mode and self.buffer.size < self.config.min_data_size:
+            # 返回空结果，让MPC回退到物理模型
+            if return_uncertainty:
+                return None, None, None
+            return None, None
+        
         # 转换输入格式
         positions = np.asarray(state['positions'], dtype=np.float32)
         velocities = np.asarray(state['velocities'], dtype=np.float32)
@@ -284,8 +302,17 @@ class LearnedWorldModel:
         
         # 模型预测
         with torch.no_grad():
-            if return_uncertainty:
+            if return_uncertainty or self.config.skip_uncertain_predictions:
                 pred, uncertainty = self.model(state_tensor, action_tensor, global_tensor, return_uncertainty=True)
+                
+                # 跳过高不确定性预测
+                if self.config.skip_uncertain_predictions:
+                    unc_mean = float(uncertainty.mean().item())
+                    if unc_mean > 0.5:  # 阈值可调
+                        # 不确定性太高，返回None让MPC回退到物理模型
+                        if return_uncertainty:
+                            return None, None, uncertainty.squeeze(0).cpu().numpy()
+                        return None, None
             else:
                 pred = self.model(state_tensor, action_tensor, global_tensor, return_uncertainty=False)
                 uncertainty = None
@@ -317,7 +344,7 @@ class LearnedWorldModel:
             return self.blend_ratio
         
         # 基于训练数据量和模型误差自适应
-        if self.buffer.size < 1000:  # 数据不足，主要用物理模型
+        if self.buffer.size < self.config.min_data_size:  # 数据不足，主要用物理模型
             return 0.1
         
         # 基于最近的模型误差
