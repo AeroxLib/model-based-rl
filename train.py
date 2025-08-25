@@ -400,14 +400,17 @@ def run_visual_training(mode='hybrid', episodes=10, render_speed=0.1):
                         reward_scalar = float(sum(rewards[a] for a in env.agents)) / len(env.agents)
                         world_model.store_transition(state, action_used, next_state, reward_scalar)
                         
-                        # 定期训练世界模型
-                        if step_cnt % world_model.config.train_freq == 0:
+                        # 定期训练世界模型 - 优化：只在数据充足时训练
+                        if (step_cnt % world_model.config.train_freq == 0 and 
+                            world_model.buffer.size >= world_model.config.batch_size * 3):
                             model_loss = world_model.train_model()
-                            if model_loss is not None and step_cnt % 50 == 0:
-                                print(f"[世界模型] step={step_cnt} 训练损失={model_loss:.4f}")
+                            if model_loss is not None and step_cnt % 100 == 0:  # 减少打印频率
+                                print(f"[世界模型] step={step_cnt} 训练损失={model_loss:.4f} 数据量={world_model.buffer.size}")
                                 
                     except Exception as e:
                         # 不影响主训练流程
+                        if step_cnt % 200 == 0:  # 偶尔打印错误用于调试
+                            print(f"[世界模型] 训练跳过: {e}")
                         pass
                 
                 obs = next_obs

@@ -458,6 +458,11 @@ class MPCController:
                 # 学习模型预测
                 learned_pos, learned_vel = self.world_model.predict_next_state(state, actions)
                 
+                # 检查学习模型是否返回有效预测（快速模式可能返回None）
+                if learned_pos is None or learned_vel is None:
+                    # 学习模型选择跳过预测，使用纯物理模型
+                    return physics_pos, physics_vel
+                
                 # 加权融合: (1-α)*物理 + α*学习
                 final_pos = (1 - blend_ratio) * physics_pos + blend_ratio * learned_pos
                 final_vel = (1 - blend_ratio) * physics_vel + blend_ratio * learned_vel

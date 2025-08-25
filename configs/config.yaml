@@ -89,27 +89,31 @@ world_model:
   # 网络结构
   state_dim: 4  # pos(2) + vel(2) per agent
   action_dim: 2
-  hidden_size: 256
-  num_layers: 3
+  hidden_size: 128  # 减半隐藏层大小
+  num_layers: 2  # 减少网络层数
   
   # 训练参数
   lr: 1.0e-3
-  batch_size: 64
-  buffer_size: 10000
-  train_freq: 10  # 每10步训练一次
+  batch_size: 32  # 减小批次大小，加快单次训练
+  buffer_size: 5000  # 减小缓冲区，减少内存占用
+  train_freq: 50  # 降低训练频率：每50步训练一次
   
   # 集成学习（不确定性估计）
   use_ensemble: true
-  ensemble_size: 5
+  ensemble_size: 3  # 减少集成模型数量：5→3
   
   # 模型融合策略
   blend_ratio: 0.3  # 0=纯学习模型, 1=纯物理模型
   adaptive_blending: true  # 自适应融合权重
-  min_data_size: 1000  # 最少数据量才启用学习模型
+  min_data_size: 500  # 降低启用阈值：1000→500
   
   # 训练策略
-  warmup_episodes: 50  # 前50个episode纯收集数据
-  max_model_updates_per_step: 5  # 每步最多更新模型5次
+  warmup_episodes: 20  # 减少warmup时间：50→20个episode
+  max_model_updates_per_step: 1  # 限制每步最多更新1次
+  
+  # 性能优化
+  use_fast_mode: true  # 启用快速模式
+  skip_uncertain_predictions: true  # 跳过高不确定性预测
 
 # GAT网络配置
 gat:
