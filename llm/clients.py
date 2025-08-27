@@ -8,7 +8,7 @@ CFG_PATH = Path(__file__).parent / "config.yaml"
 def load_llm_config(path: Path = CFG_PATH) -> Dict[str, Any]:
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     # 环境变量覆盖
-    provs = ["GPT","VLM","QWEN","CLAUDE","GENERIC"]
+    provs = ["GPT","VLM","QWEN","QWEN3","KIMI","DEEPSEEK","CLAUDE","GENERIC"]
     for p in provs:
         env_base = os.getenv(f"{p}_API_BASE")
         env_key  = os.getenv(f"{p}_API_KEY")
@@ -37,7 +37,7 @@ class LLMClient:
         self.api_key  = api_key
         self.model    = model
 
-        if self.provider in ("GPT","VLM","QWEN","GENERIC"):
+        if self.provider in ("GPT","VLM","QWEN","QWEN3","KIMI","DEEPSEEK","GENERIC"):
             try:
                 from openai import OpenAI
             except Exception as e:

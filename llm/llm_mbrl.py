@@ -135,19 +135,41 @@ class LLMMBRLClient:
             scenario_description: 场景描述
             
         Returns:
-            初始策略参数字典
+            初始策略参数字典，包含mpc_params和reward_params两部分
         """
         # 构建提示
         messages = [
-            {"role": "system", "content": """你是一个多智能体强化学习专家。
-根据场景描述，生成适合该场景的初始策略参数。
-参数应包括action_biases（动作偏置）等。
-请返回JSON格式的参数。"""},
-            {"role": "user", "content": f"""
-场景描述:
-{scenario_description}
+            {"role": "system", "content": """你是一个多智能体控制系统专家，精通MPC和强化学习。
+根据任务描述，生成最佳初始化参数。你的输出将直接用于初始化控制系统。
 
-请生成适合此场景的初始策略参数。返回JSON格式。
+你需要生成两类参数:
+1. MPC控制器参数 (mpc_params)
+2. 强化学习奖励参数 (reward_params)
+
+请确保返回的JSON格式正确，并且参数值在合理范围内。"""},
+            {"role": "user", "content": f"""
+任务描述: {scenario_description}
+
+请生成JSON格式的参数，包括:
+
+1. MPC控制器参数 (mpc_params):
+   - coverage_weight: 覆盖权重 [0.1-10.0]
+   - connectivity_weight: 连通权重 [0.1-10.0]
+   - collision_weight: 碰撞权重 [0.1-10.0]
+   - formation_weight: 编队权重 [0.1-10.0]
+   - safety_distance: 安全距离 [0.05-1.0]
+   - horizon: 规划步数 [3-10]
+   - num_samples: 采样数 [50-300]
+   - elite_ratio: 精英比例 [0.1-0.3]
+
+2. 强化学习奖励参数 (reward_params):
+   - coverage_reward_weight: 覆盖奖励权重 [1.0-20.0]
+   - connectivity_reward_weight: 连通奖励权重 [1.0-20.0]
+   - connectivity_penalty_weight: 连通惩罚权重 [1.0-20.0]
+   - collision_penalty_weight: 碰撞惩罚权重 [1.0-20.0]
+   - formation_reward_weight: 编队奖励权重 [0.1-10.0]
+
+参数应该反映任务的优先级和约束条件。请根据任务描述调整各参数的相对重要性。
 """}
         ]
         
@@ -155,15 +177,47 @@ class LLMMBRLClient:
         try:
             result = self._call_api(
                 messages, 
-                temperature=0.3, 
+                temperature=0.2, 
+                max_tokens=1500,
                 response_format={"type": "json_object"}
             )
             if result:
-                return json.loads(result)
+                params = json.loads(result)
+                print(f"✅ LLM生成参数成功")
+                return params
         except Exception as e:
-            print(f"策略初始化失败: {e}")
+            print(f"❌ 策略初始化失败: {e}")
+            # 如果JSON解析失败，尝试提取JSON部分
+            if result:
+                try:
+                    import re
+                    json_match = re.search(r'```json\n(.*?)\n```', result, re.DOTALL)
+                    if json_match:
+                        params = json.loads(json_match.group(1))
+                        print(f"✅ 从Markdown中提取参数成功")
+                        return params
+                except Exception:
+                    pass
         
-        return {}
+        # 返回默认参数
+        print("⚠️ 使用默认参数")
+        return {
+            "mpc_params": {
+                "coverage_weight": 1.0,
+                "connectivity_weight": 0.5,
+                "collision_weight": 2.0,
+                "formation_weight": 0.3,
+                "safety_distance": 0.1,
+                "horizon": 5
+            },
+            "reward_params": {
+                "coverage_reward_weight": 10.0,
+                "connectivity_reward_weight": 5.0,
+                "connectivity_penalty_weight": 5.0,
+                "collision_penalty_weight": 2.0,
+                "formation_reward_weight": 1.0
+            }
+        }
     
     def generate_synthetic_transitions(
         self, 

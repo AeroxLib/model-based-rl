@@ -1,6 +1,6 @@
 # llm/config.yaml
 # 说明：
-# - provider: 选择当前默认使用的模型厂商（GPT/VLM/QWEN/CLAUDE/GENERIC）
+# - provider: 选择当前默认使用的模型厂商（GPT/VLM/QWEN/QWEN3/KIMI/DEEPSEEK/CLAUDE/GENERIC）
 # - api_base/api_key/model: 按厂商分别配置；缺省将读系统环境变量覆盖（优先级：ENV > YAML）
 # - GENERIC: 任何 OpenAI-兼容协议的端点（如自建、第三方代理）
 
@@ -10,6 +10,9 @@ api_base:
   GPT: "https://api.openai.com/v1"
   VLM: "https://api.openai.com/v1"
   QWEN: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+  QWEN3: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+  KIMI: "https://api.moonshot.cn/v1"
+  DEEPSEEK: "https://api.deepseek.com/v1"
   CLAUDE: "https://api.anthropic.com"
   GENERIC: "http://127.0.0.1:8000/v1"   # 示例：本地/代理端点
 
@@ -17,6 +20,9 @@ api_key:
   GPT: "put your key here"
   VLM: "put your key here"
   QWEN: "put your key here"
+  QWEN3: "put your key here"
+  KIMI: "put your key here"
+  DEEPSEEK: "put your key here"
   CLAUDE: "put your key here"
   GENERIC: "put your key here"
 
@@ -24,5 +30,8 @@ model:
   GPT: "gpt-4o-mini"
   VLM: "gpt-4o"               # 带视觉的可放这；我们只用文本生成也可
   QWEN: "qwen-turbo"
+  QWEN3: "qwen-max"           # 通义千问3.5
+  KIMI: "moonshot-v1-128k"    # Kimi 2
+  DEEPSEEK: "deepseek-chat"   # DeepSeek
   CLAUDE: "claude-3-5-sonnet-20240620"
   GENERIC: "gpt-4o-mini-compatible"
