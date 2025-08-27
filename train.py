@@ -6,6 +6,7 @@ import argparse
 import os
 import sys
 import time
+import copy
 import numpy as np
 import torch
 import torch.nn as nn
@@ -137,23 +138,186 @@ def create_visual_env(config):
 
 
 # =============================================================================
+# LLM参数验证和应用函数
+# =============================================================================
+def validate_mpc_params(params):
+    """验证MPC参数的合理性"""
+    validated = {}
+    
+    # 权重参数：确保为正数且在合理范围内
+    weight_params = ['coverage_weight', 'connectivity_weight', 
+                    'collision_weight', 'formation_weight']
+    for param in weight_params:
+        if param in params:
+            value = float(params[param])
+            validated[param] = max(0.0, min(10.0, value))  # 限制在[0, 10]
+    
+    # 安全距离参数
+    if 'safety_distance' in params:
+        value = float(params['safety_distance'])
+        validated['safety_distance'] = max(0.05, min(1.0, value))  # 限制在[0.05, 1.0]
+    
+    # 规划范围参数
+    if 'horizon' in params:
+        value = int(params['horizon'])
+        validated['horizon'] = max(1, min(20, value))  # 限制在[1, 20]
+    
+    # CEM参数
+    if 'num_samples' in params:
+        value = int(params['num_samples'])
+        validated['num_samples'] = max(10, min(500, value))  # 限制在[10, 500]
+    
+    if 'elite_ratio' in params:
+        value = float(params['elite_ratio'])
+        validated['elite_ratio'] = max(0.1, min(0.5, value))  # 限制在[0.1, 0.5]
+    
+    return validated
+
+def validate_reward_params(params):
+    """验证奖励参数的合理性"""
+    validated = {}
+    
+    # 奖励权重参数：确保为正数且在合理范围内
+    reward_params = ['coverage_reward_weight', 'connectivity_reward_weight', 
+                    'connectivity_penalty_weight', 'collision_penalty_weight',
+                    'formation_reward_weight']
+    for param in reward_params:
+        if param in params:
+            value = float(params[param])
+            validated[param] = max(0.0, min(50.0, value))  # 限制在[0, 50]
+    
+    return validated
+
+def apply_llm_initialization(config, task_description):
+    """
+    安全地应用LLM生成的参数，失败时保持原配置不变
+    """
+    try:
+        from llm.llm_mbrl import LLMMBRLClient
+        
+        print("🤖 正在调用LLM生成初始化参数...")
+        llm_client = LLMMBRLClient()
+        llm_params = llm_client.generate_initial_policy(task_description)
+        
+        # 备份原配置
+        original_config = copy.deepcopy(config)
+        
+        # 验证并应用MPC参数
+        if 'mpc_params' in llm_params:
+            validated_mpc = validate_mpc_params(llm_params['mpc_params'])
+            config['mpc'].update(validated_mpc)
+            print(f"✅ LLM-MPC参数: {validated_mpc}")
+        
+        # 验证并应用奖励参数
+        if 'reward_params' in llm_params:
+            validated_reward = validate_reward_params(llm_params['reward_params'])
+            if 'reward_params' not in config:
+                config['reward_params'] = {}
+            config['reward_params'].update(validated_reward)
+            print(f"✅ LLM-奖励参数: {validated_reward}")
+        
+        return config
+        
+    except Exception as e:
+        print(f"❌ LLM参数应用失败: {e}")
+        print("📋 回退到默认配置参数")
+        # 返回原配置，确保程序继续运行
+        return config
+
+def load_config_with_llm_support(config_path, use_llm_arg=False, task_description_arg=None):
+    """
+    加载配置文件，支持LLM配置但保持向后兼容
+    
+    Args:
+        config_path: 配置文件路径
+        use_llm_arg: 命令行参数中是否指定了--use-llm
+        task_description_arg: 命令行参数中提供的任务描述
+    """
+    config = load_config(config_path)
+    
+    # 如果没有LLM配置段，添加默认值
+    if 'llm' not in config:
+        config['llm'] = {
+            'enabled': False,
+            'provider': 'GPT',
+            'model': 'gpt-4',
+            'task_description': ""
+        }
+    
+    # 命令行参数优先级高于配置文件
+    if use_llm_arg:
+        config['llm']['enabled'] = True
+    
+    if task_description_arg:
+        config['llm']['task_description'] = task_description_arg
+    
+    # 如果没有reward_params配置段，添加默认值
+    if 'reward_params' not in config:
+        config['reward_params'] = {
+            'coverage_reward_weight': 10.0,
+            'connectivity_reward_weight': 5.0,
+            'connectivity_penalty_weight': 5.0,
+            'collision_penalty_weight': 2.0,
+            'formation_reward_weight': 1.0
+        }
+    
+    # 确保环境配置中包含reward_config
+    if 'environment' not in config:
+        config['environment'] = {}
+    
+    # 将奖励参数传递给环境
+    config['environment']['reward_config'] = config.get('reward_params', {})
+    
+    return config
+
+# =============================================================================
 # 主循环（动作融合 α 由 GAT 预测；训练 α / 权重头）
 # =============================================================================
-def run_visual_training(mode='hybrid', episodes=10, render_speed=0.1):
-    """运行可视化训练（支持 'mpc' | 'rl' | 'hybrid'）"""
+def run_visual_training(mode='hybrid', episodes=10, render_speed=0.1, 
+                       use_llm=False, task_description=None):
+    """
+    运行可视化训练
+    
+    Args:
+        mode: 训练模式 ('mpc', 'rl', 'hybrid')
+        episodes: 训练轮数
+        render_speed: 渲染速度
+        use_llm: 是否使用LLM初始化参数 (默认: False)
+        task_description: 任务描述 (仅在use_llm=True时使用)
+    """
 
     print(f"🎬 启动可视化训练 - 模式: {mode}")
+    if use_llm and task_description:
+        print(f"🤖 LLM模式: 启用，任务描述: {task_description}")
+    else:
+        print("📋 标准模式: 使用配置文件参数")
     print("=" * 56)
 
     # 1) 加载配置与设备
-    config = load_config('configs/config.yaml')
+    config = load_config_with_llm_support('configs/config.yaml', use_llm, task_description)
     set_seed(42)
     device = get_device(True)
 
-    # 2) 环境 / 算法
+    # 2) === 🚀 条件性LLM参数接入 ===
+    if (use_llm and task_description) or (config['llm'].get('enabled') and config['llm'].get('task_description')):
+        try:
+            # 优先使用命令行参数，其次使用配置文件中的任务描述
+            task_desc = task_description or config['llm'].get('task_description', "")
+            if task_desc:
+                config = apply_llm_initialization(config, task_desc)
+                print("✅ LLM参数初始化完成")
+            else:
+                print("⚠️ 未提供任务描述，使用默认配置")
+        except Exception as e:
+            print(f"⚠️ LLM初始化失败，使用默认配置: {e}")
+            # 继续使用原配置，不中断程序
+    else:
+        print("📋 使用配置文件默认参数")
+
+    # 3) 环境 / 算法
     env = create_visual_env(config)
 
-    # 3) 世界模型（新增 - Model-Based RL 的核心）
+    # 4) 世界模型（新增 - Model-Based RL 的核心）
     world_model = None
     if mode in ['mpc', 'hybrid']:
         # 从配置文件读取世界模型参数
@@ -507,9 +671,20 @@ def main():
     parser.add_argument("--mode", type=str, default="hybrid",choices=["mpc", "rl", "hybrid"],help="训练模式")
     parser.add_argument("--episodes", type=int, default=5,help="训练 episodes 数量")
     parser.add_argument("--speed", type=float, default=0.02,help="渲染速度（秒/步）")
+    
+    # === 🚀 新增LLM控制参数 ===
+    parser.add_argument("--use-llm", action="store_true", default=False,
+                       help="是否使用LLM初始化参数")
+    parser.add_argument("--task-description", type=str, default="",
+                       help="任务描述（仅在--use-llm时生效）")
+    
     args = parser.parse_args()
-
-    run_visual_training(args.mode, args.episodes, args.speed)
+    
+    # 只有明确指定才使用LLM
+    task_desc = args.task_description if args.use_llm and args.task_description else None
+    
+    run_visual_training(args.mode, args.episodes, args.speed, 
+                       use_llm=args.use_llm, task_description=task_desc)
 
 
 if __name__ == "__main__":

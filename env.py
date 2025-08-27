@@ -49,7 +49,8 @@ class UAVTopologyEnv(gym.Env):
                  max_speed=6.0,
                  communication_range=1.0,
                  coverage_radius=0.5,
-                 dt=0.1):
+                 dt=0.1,
+                 reward_config=None):
 
         # 基础参数设置
         self.num_agents = num_agents
@@ -137,6 +138,10 @@ class UAVTopologyEnv(gym.Env):
         self.num_priority_targets = int(self.num_targets * self.priority_targets_ratio)
         self.priority_target_indices = []
 
+        # === 🚀 奖励参数配置（支持LLM调整）===
+        self.reward_config = reward_config or {}
+        self._setup_reward_params()
+
         # 设置观察和动作空间
         self._setup_spaces()
 
@@ -149,6 +154,24 @@ class UAVTopologyEnv(gym.Env):
 
         #条件设置
         self._success_streak =  0
+        
+    def _setup_reward_params(self):
+        """设置奖励参数，支持LLM生成的参数"""
+        # 覆盖奖励权重
+        self.coverage_reward_weight = float(self.reward_config.get('coverage_reward_weight', 10.0))
+        
+        # 连通奖励/惩罚权重
+        self.connectivity_reward_weight = float(self.reward_config.get('connectivity_reward_weight', 5.0))
+        self.connectivity_penalty_weight = float(self.reward_config.get('connectivity_penalty_weight', 5.0))
+        
+        # 碰撞惩罚权重
+        self.collision_penalty_weight = float(self.reward_config.get('collision_penalty_weight', 2.0))
+        
+        # 编队奖励权重
+        self.formation_reward_weight = float(self.reward_config.get('formation_reward_weight', 1.0))
+        
+        print(f"✅ 奖励参数设置完成: 覆盖={self.coverage_reward_weight}, " + 
+              f"连通+={self.connectivity_reward_weight}, 连通-={self.connectivity_penalty_weight}")
 
     def _setup_spaces(self):
         """设置观察和动作空间"""
@@ -303,19 +326,23 @@ class UAVTopologyEnv(gym.Env):
         }
 
     def _compute_basic_rewards(self):
-        """计算基础奖励 - 简化版本"""
+        """计算基础奖励 - 支持LLM参数"""
         rewards = {}
 
         # 计算覆盖率
-        coverage_rate, fully_connected, _, _, _ = self.calculate_coverage_complete()
+        coverage_rate, fully_connected, _, unconnected_count, priority_coverage = self.calculate_coverage_complete()
 
-        # 基础奖励：覆盖率 + 连通性
-        base_reward = coverage_rate * 10.0
+        # 使用LLM生成的奖励权重参数（在_setup_reward_params中设置）
+        base_reward = coverage_rate * self.coverage_reward_weight
+        
+        # 连通性奖励/惩罚
         if fully_connected:
-            base_reward += 5.0
+            base_reward += self.connectivity_reward_weight
         else:
-            base_reward -= 5.0
-
+            # 惩罚力度可与未连通节点数成比例
+            penalty = self.connectivity_penalty_weight * (1.0 + 0.2 * unconnected_count)
+            base_reward -= penalty
+            
         # 为每个智能体分配相同的基础奖励
         for i, agent in enumerate(self.agents):
             if i in self.active_agents:
